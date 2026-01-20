@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Dict, Any
 import markdown
 from jinja2 import Template
-from premailer import transform
+
+# Optional CSS inlining (for email compatibility)
+try:
+    from premailer import transform
+except ImportError:
+    transform = None
 
 
 class TemplateManager:
@@ -59,8 +64,9 @@ class TemplateManager:
         # Convert to HTML if needed
         if format == "html":
             rendered = markdown.markdown(rendered)
-            # Inline CSS for email compatibility
-            rendered = transform(rendered)
+            # Inline CSS for email compatibility (if premailer available)
+            if transform:
+                rendered = transform(rendered)
 
         return rendered
 

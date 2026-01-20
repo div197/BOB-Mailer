@@ -1,68 +1,67 @@
 """
 Configuration Management for BOB Mailer
+State-of-the-Art ZeptoMail Integration (2026)
 
-Loads environment variables and provides configuration access
+Dedicated to: Surendra Singh Chouhan
+Philosophy: Nishkaam Karma Yoga (Selfless Service)
 """
 
 import os
-from typing import Literal
+from typing import Optional
 from pydantic import Field
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Application Settings"""
+    """Application Settings - Optimized for ZeptoMail"""
 
     # Application
     app_name: str = "BOB-Mailer"
-    app_env: Literal["development", "staging", "production"] = "development"
+    app_env: str = "development"
     debug: bool = False
     log_level: str = "INFO"
 
-    # Email Provider
-    email_provider: Literal["sendgrid", "zepomail", "ses", "smtp"] = "sendgrid"
+    # ZeptoMail Configuration (Primary Provider)
+    zepomail_api_key: str = Field(
+        default="",
+        description="ZeptoMail Send Mail Token"
+    )
+    zepomail_from_email: str = Field(
+        default="noreply@example.com",
+        description="Verified sender email address"
+    )
+    zepomail_from_name: str = Field(
+        default="Divyanshu (ABC Steps)",
+        description="Sender display name"
+    )
+    zepomail_api_url: str = Field(
+        default="https://api.zeptomail.com/v1.1/email",
+        description="ZeptoMail API endpoint"
+    )
 
-    # SendGrid
-    sendgrid_api_key: str = ""
-    sendgrid_from_email: str = "noreply@example.com"
-    sendgrid_from_name: str = "ABC Steps"
+    # Email Features
+    enable_click_tracking: bool = True
+    enable_open_tracking: bool = True
+    enable_reply_tracking: bool = False
 
-    # ZeptoMail
-    zepomail_api_key: str = ""
-    zepomail_from_email: str = "noreply@example.com"
+    # Queue (Optional - for future use)
+    enable_queue: bool = False
+    queue_backend: str = "memory"  # Options: memory, redis
 
-    # AWS SES
-    aws_access_key_id: str = ""
-    aws_secret_access_key: str = ""
-    aws_region: str = "us-east-1"
-
-    # SMTP Fallback
-    smtp_host: str = ""
-    smtp_port: int = 587
-    smtp_user: str = ""
-    smtp_password: str = ""
-    smtp_use_tls: bool = True
-
-    # Queue
-    redis_url: str = "redis://localhost:6379/0"
-    queue_name: str = "bob-mailer"
-    enable_queue: bool = True
-
-    # Features
-    enable_webhooks: bool = False
-    webhook_secret: str = ""
-
-    # Rate Limiting
-    rate_limit_per_minute: int = 10
-    rate_limit_per_hour: int = 100
-
-    # NCERT Integration
+    # NCERT Integration (Optional)
     ncert_base_url: str = "http://localhost:3002"
     ncert_api_key: str = ""
 
-    class Config:
-        env_file = ".env"
-        case_sensitive = False
+    # Rate Limiting
+    rate_limit_per_minute: int = 60
+    rate_limit_per_hour: int = 1000
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore"
+    )
 
 
 # Global settings instance
@@ -74,5 +73,5 @@ def get_settings() -> Settings:
     return settings
 
 
-# For backward compatibility
+# Backward compatibility
 Config = Settings
