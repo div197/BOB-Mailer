@@ -1,20 +1,51 @@
 # CLAUDE.md - AI Assistant Guide for BOB-Mailer
 
+**BOB = Break Ordinary Boundaries**
+
 This document provides essential context for AI assistants working with the BOB-Mailer codebase.
 
 ## Project Overview
 
-**BOB Mailer** is a specialized email/notification system for the BOB-Suru Educational Ecosystem. It is optimized exclusively for **ZeptoMail API** integration (2026).
-
-### Purpose
-- Send educational notifications to students
-- Deliver daily current affairs via email
-- Notify about exam updates, admit cards, and results
-- Queue-based email processing (planned)
-- Template management system
+**BOB Mailer** is an enterprise-grade autonomous email system. It provides:
+- Queue-based email processing with SQLite backend
+- Automatic retries with exponential backoff
+- Rate limiting
+- Batch sending
+- Template support
+- Worker daemon for background processing
+- Full CLI interface
 
 ### Philosophy
 The project follows **Nishkaam Karma Yoga** (Selfless Service) and is dedicated to Surendra Singh Chouhan.
+
+---
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                    BOB MAILER v2.0 ARCHITECTURE                      │
+├─────────────────────────────────────────────────────────────────────┤
+│                                                                     │
+│   ┌──────────────┐     ┌──────────────┐     ┌──────────────┐       │
+│   │    CLI       │────▶│    QUEUE     │────▶│   WORKER     │       │
+│   │  (cli.py)    │     │  (SQLite)    │     │ (Background) │       │
+│   └──────────────┘     └──────────────┘     └──────────────┘       │
+│          │                    │                    │                │
+│          │                    │                    ▼                │
+│          │              ┌─────┴─────┐       ┌──────────────┐       │
+│          │              │  DATABASE │       │   SENDER     │       │
+│          │              │ (SQLite)  │       │ (ZeptoMail)  │       │
+│          │              └───────────┘       └──────────────┘       │
+│          │                                         │                │
+│          ▼                                         ▼                │
+│   ┌──────────────┐                         ┌──────────────┐        │
+│   │  TEMPLATES   │                         │  ZEPTOMAIL   │        │
+│   │  (Markdown)  │                         │  API (.in)   │        │
+│   └──────────────┘                         └──────────────┘        │
+│                                                                     │
+└─────────────────────────────────────────────────────────────────────┘
+```
 
 ---
 
@@ -23,55 +54,88 @@ The project follows **Nishkaam Karma Yoga** (Selfless Service) and is dedicated 
 ```
 BOB-Mailer/
 ├── src/                    # Main source code
-│   ├── __init__.py         # Package exports (ZeptoMailer, Mailer, TemplateManager, Settings)
-│   ├── config.py           # Configuration via Pydantic BaseSettings
-│   ├── sender.py           # ZeptoMailer class - email sending via ZeptoMail API
-│   └── templates.py        # TemplateManager - Markdown to HTML templates
+│   ├── __init__.py         # Package exports (v2.0.0)
+│   ├── config.py           # Configuration (Pydantic)
+│   ├── database.py         # SQLite database + repositories
+│   ├── queue.py            # Email queue system
+│   ├── sender.py           # ZeptoMailer with retry logic
+│   ├── worker.py           # Background worker daemon
+│   ├── templates.py        # Template manager
+│   └── cli.py              # Command-line interface
 ├── tests/
-│   └── test_mailer.py      # Test suite (5 tests)
+│   └── test_mailer.py      # Test suite (8 tests)
 ├── docs/                   # Documentation
-│   ├── API-REFERENCE.md    # Complete API docs
-│   ├── SETUP-GUIDE.md      # Installation guide
-│   └── ZEPTOMAIL-API.md    # ZeptoMail API reference
+│   ├── API-REFERENCE.md
+│   ├── SETUP-GUIDE.md
+│   └── ZEPTOMAIL-API.md
+├── templates/              # Email templates (auto-created)
 ├── requirements.txt        # Python dependencies
+├── .env                    # Configuration (gitignored)
 ├── .env.example            # Environment template
-├── README.md               # Project documentation
-└── LICENSE                 # MIT License
+├── bob_mailer.db           # SQLite database (auto-created)
+├── README.md
+├── CLAUDE.md               # This file
+└── LICENSE
 ```
 
 ---
 
-## Key Files and Components
+## Key Components
 
-### `src/config.py`
-- Uses **Pydantic BaseSettings** for type-safe configuration
-- Loads from `.env` file automatically
-- Global singleton: `settings = Settings()`
+### `src/config.py` - Configuration
+- **Pydantic BaseSettings** for type-safe config
+- Auto-loads from `.env` file
 - Key settings:
-  - `zepomail_api_key` - ZeptoMail API token (required)
-  - `zepomail_from_email` - Sender email address
-  - `zepomail_from_name` - Sender display name
-  - `enable_click_tracking` / `enable_open_tracking` - Analytics
+  - `zepomail_api_key` - API token (required)
+  - `zepomail_api_url` - API endpoint (`https://api.zeptomail.in/v1.1/email`)
+  - Rate limiting, retries, tracking options
 
-### `src/sender.py`
-- **ZeptoMailer** class - main email sending functionality
-- Methods:
-  - `send()` - Send email with full control (to, subject, html, cc, bcc, attachments, etc.)
-  - `send_template()` - Send using template name and data
-  - `_build_payload()` - Internal: builds ZeptoMail API request
-  - `_send_request()` - Internal: HTTP request to ZeptoMail
-- `Mailer` is an alias for `ZeptoMailer` (backward compatibility)
+### `src/database.py` - SQLite Database
+- **Database** class - thread-safe SQLite with WAL mode
+- **JobRepository** - CRUD for email jobs
+- **RateLimiter** - Token bucket rate limiting
+- Tables: `email_jobs`, `email_events`, `statistics`, `rate_limits`
 
-### `src/templates.py`
-- **TemplateManager** class - handles Markdown templates
+### `src/queue.py` - Queue System
+- **EmailQueue** class - high-level queue API
 - Methods:
-  - `render()` - Render template with Jinja2 + convert to HTML
-  - `create_template()` - Create new template file
-  - `list_templates()` - List available templates
-- Predefined templates in `DEFAULT_TEMPLATES` dict:
-  - `ncert_update` - New content notifications
-  - `exam_notification` - Exam-related notices
-  - `daily_current_affairs` - Daily news digest
+  - `enqueue()` - Add single email
+  - `enqueue_batch()` - Add batch with personalization
+  - `dequeue()` - Get next job (respects rate limits)
+  - `complete()` / `fail()` - Mark job status
+- Priority levels: CRITICAL(1), HIGH(3), NORMAL(5), LOW(7), BULK(9)
+
+### `src/sender.py` - ZeptoMailer
+- **ZeptoMailer** class - email sending
+- Features:
+  - Automatic retries with exponential backoff
+  - HTTP session with retry strategy
+  - Batch sending support
+  - Template integration
+- Methods:
+  - `send()` - Send single email
+  - `send_batch()` - Send multiple emails
+  - `send_template()` - Send using template
+
+### `src/worker.py` - Background Worker
+- **Worker** class - processes queue in background
+- Features:
+  - Graceful shutdown (SIGINT/SIGTERM)
+  - Configurable poll interval
+  - Event callbacks
+- Can run blocking or in background thread
+
+### `src/cli.py` - Command Line Interface
+Commands:
+- `bob send` - Send email immediately
+- `bob enqueue` - Add to queue
+- `bob worker` - Start worker daemon
+- `bob stats` - Show queue statistics
+- `bob list` - List jobs
+- `bob status <id>` - Check job status
+- `bob cancel <id>` - Cancel job
+- `bob test` - Send test email
+- `bob config` - Show configuration
 
 ---
 
@@ -79,88 +143,62 @@ BOB-Mailer/
 
 ### Setup
 ```bash
-# Create virtual environment
-python3 -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\activate
-
-# Install dependencies
 pip install -r requirements.txt
-
-# Configure environment
 cp .env.example .env
 # Edit .env with your ZeptoMail API key
 ```
 
 ### Testing
 ```bash
-# Run the test suite
+# Run test suite (8 tests)
 python tests/test_mailer.py
-
-# Run with pytest (if installed)
-pytest tests/
-
-# Run with coverage
-pytest --cov=src tests/
-
-# Quick import test
-python -c "from src import ZeptoMailer; print('OK')"
 
 # Send test email
 python -m src.sender
+# or
+python -m src.cli test --to your@email.com
 ```
 
-### Development Workflow
+### CLI Usage
 ```bash
-# 1. Create feature branch
-git checkout -b feature/your-feature
+# Send immediately
+python -m src.cli send --to user@example.com --subject "Hi" --html "<h1>Hello</h1>"
 
-# 2. Make changes and test
-python tests/test_mailer.py
+# Enqueue for worker
+python -m src.cli enqueue --to user@example.com --subject "Hi" --html "<h1>Hello</h1>" --priority high
 
-# 3. Commit changes
-git add .
-git commit -m "feat: add your feature"
+# Start worker
+python -m src.cli worker
 
-# 4. Push
-git push origin feature/your-feature
+# Check stats
+python -m src.cli stats
 ```
 
----
-
-## Code Conventions
-
-### Module Structure
-- Each module starts with a docstring including dedication and philosophy
-- Clear separation: config, sender, templates
-
-### Type Hints
-- All public methods have full type annotations
-- Use `Optional[T]` for optional parameters
-- Use `Union[str, List[str]]` for flexible inputs
-
-### Return Values
-Email send operations return a consistent dict:
+### Programmatic Usage
 ```python
-{
-    "status_code": int,      # HTTP status
-    "success": bool,         # True if sent
-    "request_id": str,       # ZeptoMail tracking ID
-    "message": str,          # Human-readable message
-    "data": Any,             # Response payload
-    "error": Any             # Error details if failed
-}
+from src import ZeptoMailer, get_queue, Worker
+
+# Direct sending
+mailer = ZeptoMailer()
+result = mailer.send(
+    to="user@example.com",
+    subject="Hello",
+    html="<h1>Hi</h1>"
+)
+
+# Queue-based
+queue = get_queue()
+job = queue.enqueue(
+    to="user@example.com",
+    subject="Hello",
+    html="<h1>Hi</h1>",
+    priority=3  # HIGH
+)
+
+# Start worker in background
+worker = Worker()
+worker.start_background()
 ```
-
-### Error Handling
-- `ValueError` for configuration errors (missing API key)
-- `requests.RequestException` for network issues
-- All errors logged via `structlog`
-
-### Naming Conventions
-- Classes: PascalCase (`ZeptoMailer`, `TemplateManager`)
-- Methods: snake_case (`send_template`, `_build_payload`)
-- Private methods: underscore prefix (`_send_request`)
-- Constants: UPPER_SNAKE_CASE (`DEFAULT_TEMPLATES`)
 
 ---
 
@@ -170,115 +208,101 @@ Email send operations return a consistent dict:
 |----------|----------|---------|-------------|
 | `ZEPOMAIL_API_KEY` | Yes | - | ZeptoMail Send Mail Token |
 | `ZEPOMAIL_FROM_EMAIL` | No | noreply@example.com | Sender email |
-| `ZEPOMAIL_FROM_NAME` | No | Divyanshu (ABC Steps) | Sender name |
-| `ZEPOMAIL_API_URL` | No | https://api.zeptomail.com/v1.1/email | API endpoint |
+| `ZEPOMAIL_FROM_NAME` | No | BOB Mailer | Sender name |
+| `ZEPOMAIL_API_URL` | No | https://api.zeptomail.in/v1.1/email | API endpoint (India) |
 | `ENABLE_CLICK_TRACKING` | No | True | Track link clicks |
 | `ENABLE_OPEN_TRACKING` | No | True | Track email opens |
-| `DEBUG` | No | False | Debug mode |
-| `LOG_LEVEL` | No | INFO | Logging level |
+| `RATE_LIMIT_PER_SECOND` | No | 10 | Rate limit per second |
+| `RATE_LIMIT_PER_MINUTE` | No | 100 | Rate limit per minute |
+| `MAX_RETRIES` | No | 3 | Retry attempts on failure |
+| `RETRY_DELAY` | No | 1.0 | Base retry delay (seconds) |
+| `RETRY_BACKOFF` | No | 2.0 | Exponential backoff multiplier |
 
 ---
 
-## Dependencies
+## Return Values
 
-Core (required):
-- `pydantic>=2.5.0` - Settings validation
-- `pydantic-settings>=2.1.0` - .env file loading
-- `requests>=2.31.0` - HTTP client
-- `jinja2>=3.1.2` - Template rendering
-- `markdown>=3.5.1` - Markdown to HTML
-
-Optional:
-- `premailer` - CSS inlining for emails
-- `structlog` - Structured logging
-- `pytest` - Testing framework
+All send operations return:
+```python
+{
+    "success": bool,         # True if sent
+    "status_code": int,      # HTTP status (201 = success)
+    "request_id": str,       # ZeptoMail tracking ID
+    "message": str,          # Human-readable message
+    "data": dict,            # API response data
+    "error": dict            # Error details if failed
+}
+```
 
 ---
 
-## Common Tasks for AI Assistants
+## Job Status Flow
+
+```
+PENDING ──▶ PROCESSING ──▶ COMPLETED
+    │              │
+    │              ▼
+    │          FAILED (retry?)
+    │              │
+    │              ▼
+    └─────▶ SCHEDULED (retry delay)
+              │
+              ▼
+           PENDING
+```
+
+---
+
+## Common Tasks
 
 ### Adding a New Template
-1. Add to `DEFAULT_TEMPLATES` in `src/templates.py`
-2. Or create a `.md` file in the `templates/` directory
-3. Use Jinja2 syntax: `{{variable}}` for interpolation
-
-### Modifying Email Sending
-1. Main logic is in `ZeptoMailer.send()` in `src/sender.py`
-2. Payload construction in `_build_payload()`
-3. HTTP request in `_send_request()`
-
-### Adding Configuration
-1. Add field to `Settings` class in `src/config.py`
-2. Add to `.env.example` with documentation
-3. Access via `settings.your_field`
-
-### Running Tests
-Always run `python tests/test_mailer.py` after changes to verify:
-1. Configuration loads correctly
-2. Module imports work
-3. Mailer initializes
-4. TemplateManager works
-5. Payload building succeeds
-
----
-
-## API Quick Reference
-
-### Send Email
 ```python
-from src import ZeptoMailer
+# In src/templates.py DEFAULT_TEMPLATES dict
+"my_template": """# Title
+Dear {{name}},
+Content here...
+"""
+```
 
+### Sending Batch Emails
+```python
+queue = get_queue()
+batch_id, jobs = queue.enqueue_batch(
+    recipients=[
+        {"email": "user1@example.com", "name": "User 1"},
+        {"email": "user2@example.com", "name": "User 2"},
+    ],
+    subject="Hello {name}!",
+    html="<p>Hi {name}, welcome!</p>"
+)
+```
+
+### Custom Retry Logic
+```python
 mailer = ZeptoMailer()
-result = mailer.send(
-    to="recipient@example.com",
-    subject="Subject Line",
-    html="<h1>HTML Content</h1>",
-    track_clicks=True,
-    track_opens=True
-)
-```
-
-### Send with Template
-```python
-result = mailer.send_template(
-    to="student@example.com",
-    template="ncert_update",
-    data={
-        "student_name": "Name",
-        "chapter_name": "Chapter",
-        "class": 10,
-        "subject": "Mathematics"
-    }
-)
-```
-
-### Check Result
-```python
-if result['success']:
-    print(f"Sent! ID: {result['request_id']}")
-else:
-    print(f"Failed: {result['message']}")
+result = mailer.send(..., retry=False)  # Disable auto-retry
 ```
 
 ---
 
 ## Important Notes
 
-1. **ZeptoMail Only** - This codebase is optimized exclusively for ZeptoMail. No multi-provider complexity.
+1. **ZeptoMail India Region** - API endpoint is `api.zeptomail.in` (not .com)
 
-2. **API Key Required** - The `ZEPOMAIL_API_KEY` must be set in `.env` or passed to `ZeptoMailer()`.
+2. **SQLite Database** - Auto-created as `bob_mailer.db` in project root
 
-3. **Queue System Planned** - Queue functionality (Redis/Celery) is planned but not yet implemented.
+3. **Rate Limiting** - Built-in token bucket limiter prevents API throttling
 
-4. **NCERT Integration** - Optional integration with NCERT Classes service is supported but not active.
+4. **Graceful Shutdown** - Worker handles SIGINT/SIGTERM properly
 
-5. **No Scripts Directory** - Despite README mentioning `scripts/`, it doesn't exist. Setup is done manually.
+5. **Test Email** - Default test recipient: `recipient@example.com`
 
 ---
 
 ## Version Info
 
-- **Version**: 1.0.0
+- **Version**: 2.0.0
+- **Codename**: Break Ordinary Boundaries
 - **Author**: Divyanshu Singh Chouhan
 - **License**: MIT
 - **Last Updated**: January 2026
