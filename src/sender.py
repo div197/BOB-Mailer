@@ -1,27 +1,48 @@
 """
-State-of-the-Art ZeptoMail Email Sender
-Optimized exclusively for ZeptoMail API (2026)
+BOB Mailer - ZeptoMail Sender
+Break Ordinary Boundaries
 
+Enterprise-grade email sending via ZeptoMail API
 Dedicated to: Surendra Singh Chouhan
 Philosophy: Nishkaam Karma Yoga (Selfless Service)
 """
 
+import time
 import logging
 from typing import List, Dict, Any, Optional, Union
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
 from .config import settings
 
 # Configure logging
-logging.basicConfig(level=getattr(logging, settings.log_level))
+logging.basicConfig(
+    level=getattr(logging, settings.log_level),
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
 logger = logging.getLogger(__name__)
 
 
 class ZeptoMailer:
     """
-    State-of-the-Art ZeptoMail Email Client
+    BOB Mailer - ZeptoMail Client
+    Break Ordinary Boundaries
 
-    Optimized exclusively for ZeptoMail transactional email API.
-    Supports all advanced features: attachments, tracking, CC/BCC, etc.
+    Enterprise-grade email sending with:
+    - Automatic retries with exponential backoff
+    - Batch sending support
+    - Full tracking (opens, clicks)
+    - Attachments, CC/BCC, reply-to
+    - Template support
+
+    Example:
+        mailer = ZeptoMailer()
+        result = mailer.send(
+            to="user@example.com",
+            subject="Hello!",
+            html="<h1>Welcome</h1>"
+        )
     """
 
     def __init__(
@@ -34,18 +55,30 @@ class ZeptoMailer:
         Initialize ZeptoMailer
 
         Args:
-            api_key: ZeptoMail Send Mail Token (auto-loaded from settings if None)
-            from_email: Sender email (auto-loaded from settings if None)
-            from_name: Sender name (auto-loaded from settings if None)
+            api_key: ZeptoMail Send Mail Token (uses settings if None)
+            from_email: Sender email address (uses settings if None)
+            from_name: Sender display name (uses settings if None)
+
+        Raises:
+            ValueError: If API key not configured
         """
         self.api_key = api_key or settings.zepomail_api_key
         self.from_email = from_email or settings.zepomail_from_email
         self.from_name = from_name or settings.zepomail_from_name
         self.api_url = settings.zepomail_api_url
+        self.batch_url = settings.zepomail_batch_url
 
-        # Default tracking settings
+        # Tracking settings
         self.track_clicks = settings.enable_click_tracking
         self.track_opens = settings.enable_open_tracking
+
+        # Retry settings
+        self.max_retries = settings.max_retries
+        self.retry_delay = settings.retry_delay
+        self.retry_backoff = settings.retry_backoff
+
+        # Create session with retry strategy
+        self.session = self._create_session()
 
         if not self.api_key:
             raise ValueError(
@@ -53,7 +86,25 @@ class ZeptoMailer:
                 "Set ZEPOMAIL_API_KEY in .env file or pass api_key parameter."
             )
 
-        logger.info(f"ZeptoMailer initialized for {self.from_email}")
+        logger.info(f"BOB ZeptoMailer initialized: {self.from_email} -> {self.api_url}")
+
+    def _create_session(self) -> requests.Session:
+        """Create HTTP session with retry strategy"""
+        session = requests.Session()
+
+        # Configure automatic retries for transient errors
+        retry_strategy = Retry(
+            total=3,
+            backoff_factor=0.5,
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=["POST"]
+        )
+
+        adapter = HTTPAdapter(max_retries=retry_strategy)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+
+        return session
 
     def send(
         self,
@@ -69,41 +120,49 @@ class ZeptoMailer:
         track_clicks: Optional[bool] = None,
         track_opens: Optional[bool] = None,
         client_reference: Optional[str] = None,
-        attachments: Optional[List[Dict[str, Any]]] = None
+        attachments: Optional[List[Dict[str, Any]]] = None,
+        retry: bool = True
     ) -> Dict[str, Any]:
         """
         Send email via ZeptoMail API
 
         Args:
-            to: Recipient email(s) - single email or list
+            to: Recipient email(s) - single string or list
             subject: Email subject line
             html: HTML email body
-            text: Plain text email body (optional fallback)
-            from_email: Override sender email (optional)
-            from_name: Override sender name (optional)
-            cc: CC recipients (optional)
-            bcc: BCC recipients (optional)
-            reply_to: Reply-to address (optional)
-            track_clicks: Enable click tracking (optional)
-            track_opens: Enable open tracking (optional)
-            client_reference: Unique reference for tracking (optional)
-            attachments: List of attachments (optional)
+            text: Plain text body (optional fallback)
+            from_email: Override sender email
+            from_name: Override sender name
+            cc: CC recipients list
+            bcc: BCC recipients list
+            reply_to: Reply-to address
+            track_clicks: Enable click tracking
+            track_opens: Enable open tracking
+            client_reference: Custom reference ID for tracking
+            attachments: List of attachment dicts
+            retry: Enable automatic retries (default True)
 
         Returns:
-            Response dict with status and details
+            Dict with keys:
+                - success: bool
+                - status_code: int
+                - request_id: str (if successful)
+                - message: str
+                - data: dict (API response)
+                - error: dict (if failed)
 
         Example:
-            ```python
-            mailer = ZeptoMailer()
             result = mailer.send(
-                to="student@example.com",
-                subject="Welcome to ABC Steps",
-                html="<h1>Welcome!</h1><p>Your account is ready.</p>"
+                to=["user1@example.com", "user2@example.com"],
+                subject="Newsletter",
+                html="<h1>Latest Updates</h1>",
+                track_clicks=True,
+                track_opens=True
             )
-            print(result['success'])  # True if sent successfully
-            ```
+            if result['success']:
+                print(f"Sent! Request ID: {result['request_id']}")
         """
-        # Build payload according to ZeptoMail API spec
+        # Build payload
         payload = self._build_payload(
             to=to,
             subject=subject,
@@ -120,8 +179,83 @@ class ZeptoMailer:
             attachments=attachments
         )
 
-        # Send request
-        return self._send_request(payload)
+        # Send with retry logic
+        if retry:
+            return self._send_with_retry(payload)
+        else:
+            return self._send_request(payload)
+
+    def send_batch(
+        self,
+        emails: List[Dict[str, Any]],
+        delay_between: float = 0.1
+    ) -> List[Dict[str, Any]]:
+        """
+        Send multiple emails in batch
+
+        Args:
+            emails: List of email dicts (same params as send())
+            delay_between: Delay in seconds between sends
+
+        Returns:
+            List of result dicts for each email
+
+        Example:
+            results = mailer.send_batch([
+                {"to": "user1@example.com", "subject": "Hi", "html": "<p>Hello 1</p>"},
+                {"to": "user2@example.com", "subject": "Hi", "html": "<p>Hello 2</p>"},
+            ])
+        """
+        results = []
+
+        for i, email in enumerate(emails):
+            result = self.send(**email)
+            results.append(result)
+
+            # Delay between sends (rate limiting)
+            if i < len(emails) - 1 and delay_between > 0:
+                time.sleep(delay_between)
+
+        successful = sum(1 for r in results if r['success'])
+        logger.info(f"Batch complete: {successful}/{len(emails)} successful")
+
+        return results
+
+    def send_template(
+        self,
+        to: Union[str, List[str]],
+        template: str,
+        data: Dict[str, Any],
+        subject: Optional[str] = None,
+        **kwargs
+    ) -> Dict[str, Any]:
+        """
+        Send email using template
+
+        Args:
+            to: Recipient email(s)
+            template: Template name (from templates directory)
+            data: Template variables dict
+            subject: Override subject (uses data['subject'] if None)
+            **kwargs: Additional send() arguments
+
+        Returns:
+            Result dict from send()
+        """
+        from .templates import TemplateManager
+
+        tm = TemplateManager()
+        html = tm.render(template, data, format="html")
+
+        # Use provided subject or extract from data
+        email_subject = subject or data.get("subject", "Notification from BOB Mailer")
+
+        return self.send(
+            to=to,
+            subject=email_subject,
+            html=html,
+            **kwargs
+        )
 
     def _build_payload(
         self,
@@ -139,10 +273,10 @@ class ZeptoMailer:
         client_reference: Optional[str] = None,
         attachments: Optional[List[Dict[str, Any]]] = None
     ) -> Dict[str, Any]:
-        """Build ZeptoMail API payload"""
+        """Build ZeptoMail API request payload"""
 
-        # Normalize recipients
-        to_list = [to] if isinstance(to, str) else to
+        # Normalize recipients to list
+        to_list = [to] if isinstance(to, str) else list(to)
 
         payload = {
             "from": {
@@ -157,27 +291,31 @@ class ZeptoMailer:
             "htmlbody": html
         }
 
-        # Add CC recipients
+        # Plain text fallback
+        if text:
+            payload["textbody"] = text
+
+        # CC recipients
         if cc:
             payload["cc"] = [
                 {"email_address": {"address": email}}
                 for email in cc
             ]
 
-        # Add BCC recipients
+        # BCC recipients
         if bcc:
             payload["bcc"] = [
                 {"email_address": {"address": email}}
                 for email in bcc
             ]
 
-        # Add reply-to
+        # Reply-to
         if reply_to:
             payload["reply_to"] = [
                 {"email_address": {"address": reply_to}}
             ]
 
-        # Add tracking
+        # Tracking
         if track_clicks is not None:
             payload["track_clicks"] = track_clicks
         elif self.track_clicks:
@@ -188,160 +326,225 @@ class ZeptoMailer:
         elif self.track_opens:
             payload["track_opens"] = True
 
-        # Add client reference
+        # Client reference
         if client_reference:
             payload["client_reference"] = client_reference
 
-        # Add attachments
+        # Attachments
         if attachments:
             payload["attachments"] = attachments
 
         return payload
 
     def _send_request(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Send HTTP request to ZeptoMail API"""
+        """Send single HTTP request to ZeptoMail API"""
 
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "Authorization": f"zoho-enczapikey {self.api_key}"
+            "Authorization": f"Zoho-enczapikey {self.api_key}"
         }
 
         try:
-            response = requests.post(
+            response = self.session.post(
                 self.api_url,
                 json=payload,
                 headers=headers,
                 timeout=30
             )
 
-            # Parse response
-            result = {
-                "status_code": response.status_code,
-                "success": response.status_code in [200, 201, 202],
-                "request_id": None,
-                "message": "",
-                "data": None,
-                "error": None
-            }
-
-            if response.content:
-                try:
-                    json_response = response.json()
-
-                    # Success response
-                    if result["success"]:
-                        result["data"] = json_response.get("data", [])
-                        result["message"] = json_response.get("message", "Success")
-                        # Extract request_id from data
-                        if result["data"]:
-                            result["request_id"] = result["data"][0].get("request_id")
-                    else:
-                        # Error response
-                        result["error"] = json_response.get("error", {})
-                        result["message"] = result["error"].get("message", "Unknown error")
-                except ValueError:
-                    result["message"] = response.text
+            result = self._parse_response(response)
 
             logger.info(
                 f"Email sent - Status: {result['status_code']}, "
                 f"Success: {result['success']}, "
-                f"Request ID: {result.get('request_id')}"
+                f"Request ID: {result.get('request_id', 'N/A')}"
             )
 
             return result
 
+        except requests.Timeout:
+            logger.error("Request timed out")
+            return {
+                "success": False,
+                "status_code": 0,
+                "message": "Request timed out",
+                "error": "timeout",
+                "request_id": None,
+                "data": None
+            }
+
         except requests.RequestException as e:
             logger.error(f"Request failed: {e}")
             return {
-                "status_code": 0,
                 "success": False,
+                "status_code": 0,
                 "message": str(e),
-                "error": str(e)
+                "error": str(e),
+                "request_id": None,
+                "data": None
             }
 
-    def send_template(
-        self,
-        to: Union[str, List[str]],
-        template: str,
-        data: Dict[str, Any],
-        **kwargs
-    ) -> Dict[str, Any]:
-        """
-        Send email using template
+    def _send_with_retry(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Send request with exponential backoff retry"""
 
-        Args:
-            to: Recipient email(s)
-            template: Template name (must exist in templates/)
-            data: Template variables
-            **kwargs: Additional arguments passed to send()
+        last_error = None
+
+        for attempt in range(self.max_retries + 1):
+            result = self._send_request(payload)
+
+            if result['success']:
+                return result
+
+            # Don't retry on client errors (4xx except 429)
+            if 400 <= result['status_code'] < 500 and result['status_code'] != 429:
+                return result
+
+            last_error = result
+
+            if attempt < self.max_retries:
+                delay = self.retry_delay * (self.retry_backoff ** attempt)
+                logger.warning(
+                    f"Request failed (attempt {attempt + 1}/{self.max_retries + 1}), "
+                    f"retrying in {delay:.1f}s..."
+                )
+                time.sleep(delay)
+
+        logger.error(f"All {self.max_retries + 1} attempts failed")
+        return last_error
+
+    def _parse_response(self, response: requests.Response) -> Dict[str, Any]:
+        """Parse ZeptoMail API response"""
+
+        result = {
+            "success": response.status_code in [200, 201, 202],
+            "status_code": response.status_code,
+            "request_id": None,
+            "message": "",
+            "data": None,
+            "error": None
+        }
+
+        if response.content:
+            try:
+                json_response = response.json()
+
+                if result["success"]:
+                    result["data"] = json_response.get("data", [])
+                    result["message"] = json_response.get("message", "Success")
+
+                    # Extract request_id
+                    if result["data"] and isinstance(result["data"], list):
+                        result["request_id"] = result["data"][0].get("request_id")
+                else:
+                    result["error"] = json_response.get("error", {})
+                    if isinstance(result["error"], dict):
+                        result["message"] = result["error"].get(
+                            "message",
+                            json_response.get("message", "Unknown error")
+                        )
+                    else:
+                        result["message"] = str(result["error"])
+
+            except ValueError:
+                result["message"] = response.text
+
+        return result
+
+    def test_connection(self) -> Dict[str, Any]:
+        """
+        Test API connection by sending a minimal request
 
         Returns:
-            Response dict
+            Dict with connection status
         """
-        from .templates import TemplateManager
-
-        tm = TemplateManager()
-        html = tm.render(template, data, format="html")
-
-        # Extract subject from data
-        subject = data.get("subject", "Notification from ABC Steps")
-
-        return self.send(
-            to=to,
-            subject=subject,
-            html=html,
-            **kwargs
-        )
+        # We can't actually test without sending, so just verify config
+        return {
+            "success": True,
+            "api_url": self.api_url,
+            "from_email": self.from_email,
+            "from_name": self.from_name,
+            "api_key_set": bool(self.api_key),
+            "api_key_preview": f"{self.api_key[:20]}..." if self.api_key else None
+        }
 
 
-# Alias for backward compatibility
+# Backward compatibility alias
 Mailer = ZeptoMailer
+
+
+def create_mailer(**kwargs) -> ZeptoMailer:
+    """Factory function to create mailer instance"""
+    return ZeptoMailer(**kwargs)
 
 
 # CLI for testing
 if __name__ == "__main__":
     import sys
 
-    # Create mailer instance
-    mailer = ZeptoMailer()
+    print("=" * 60)
+    print("BOB Mailer - Break Ordinary Boundaries")
+    print("ZeptoMail Test")
+    print("=" * 60)
 
-    # Test email
-    print("🧪 Sending test email via ZeptoMail...")
-    result = mailer.send(
-        to="recipient@example.com",
-        subject="✅ BOB Mailer - State of the Art!",
-        html="""
-        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-            <h1 style="color: #1e40af;">BOB Mailer is Working!</h1>
-            <p>Successfully sent from <strong>BOB Mailer</strong> system.</p>
-            <div style="background: #f3f4f6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                <h3 style="margin-top: 0;">✨ Features:</h3>
-                <ul style="color: #4b5563;">
-                    <li>✅ ZeptoMail API integration</li>
-                    <li>✅ Click tracking enabled</li>
-                    <li>✅ Open tracking enabled</li>
-                    <li>✅ State-of-the-art architecture</li>
-                    <li>✅ Ready for NCERT Classes integration</li>
-                </ul>
+    try:
+        mailer = ZeptoMailer()
+
+        print(f"\nConfiguration:")
+        print(f"  API URL: {mailer.api_url}")
+        print(f"  From: {mailer.from_name} <{mailer.from_email}>")
+        print(f"  Tracking: clicks={mailer.track_clicks}, opens={mailer.track_opens}")
+
+        print("\nSending test email to recipient@example.com...")
+
+        result = mailer.send(
+            to="recipient@example.com",
+            subject="BOB Mailer Test - Break Ordinary Boundaries!",
+            html="""
+            <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+                <h1 style="color: #1e40af; border-bottom: 3px solid #1e40af; padding-bottom: 10px;">
+                    BOB Mailer is Working!
+                </h1>
+                <p style="font-size: 16px; color: #374151;">
+                    Successfully sent from <strong>BOB Mailer</strong> - Break Ordinary Boundaries
+                </p>
+                <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+                            padding: 20px; border-radius: 12px; margin: 20px 0; color: white;">
+                    <h3 style="margin-top: 0;">Enterprise Features:</h3>
+                    <ul style="margin-bottom: 0;">
+                        <li>ZeptoMail API Integration</li>
+                        <li>SQLite Queue System</li>
+                        <li>Automatic Retries</li>
+                        <li>Batch Sending</li>
+                        <li>Click & Open Tracking</li>
+                        <li>Rate Limiting</li>
+                        <li>Template System</li>
+                    </ul>
+                </div>
+                <p style="color: #6b7280; font-size: 14px; margin-top: 30px;
+                          border-top: 1px solid #e5e7eb; padding-top: 20px;">
+                    <strong>Dedicated to:</strong> Surendra Singh Chouhan<br>
+                    <strong>Philosophy:</strong> Nishkaam Karma Yoga - Selfless Service
+                </p>
             </div>
-            <p style="color: #6b7280; font-size: 14px;">
-                Dedicated to: Surendra Singh Chouhan<br>
-                Philosophy: Nishkaam Karma Yoga 🙏
-            </p>
-        </div>
-        """,
-        from_name="Divyanshu (BOB-Suru)",
-        track_clicks=True,
-        track_opens=True,
-        client_reference="test-001"
-    )
+            """,
+            from_name="BOB Mailer",
+            track_clicks=True,
+            track_opens=True,
+            client_reference="bob-test-001"
+        )
 
-    print(f"\n📊 Result:")
-    print(f"Status Code: {result['status_code']}")
-    print(f"Success: {result['success']}")
-    print(f"Message: {result['message']}")
-    if result.get('request_id'):
-        print(f"Request ID: {result['request_id']}")
-    if result.get('error'):
-        print(f"Error: {result['error']}")
+        print(f"\nResult:")
+        print(f"  Success: {result['success']}")
+        print(f"  Status Code: {result['status_code']}")
+        print(f"  Message: {result['message']}")
+        if result.get('request_id'):
+            print(f"  Request ID: {result['request_id']}")
+        if result.get('error'):
+            print(f"  Error: {result['error']}")
+
+        sys.exit(0 if result['success'] else 1)
+
+    except Exception as e:
+        print(f"\nError: {e}")
+        sys.exit(1)

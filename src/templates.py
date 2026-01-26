@@ -20,17 +20,22 @@ except ImportError:
 class TemplateManager:
     """Manages email templates"""
 
-    def __init__(self, template_dir: str = None):
+    def __init__(self, template_dir: str = None, auto_create_defaults: bool = True):
         """
         Initialize template manager
 
         Args:
             template_dir: Path to templates directory
+            auto_create_defaults: Auto-create default templates if missing
         """
         if template_dir is None:
             template_dir = Path(__file__).parent.parent / "templates"
         self.template_dir = Path(template_dir)
         self.template_dir.mkdir(parents=True, exist_ok=True)
+
+        # Auto-create default templates if directory is empty
+        if auto_create_defaults:
+            self._ensure_default_templates()
 
     def render(
         self,
@@ -87,6 +92,56 @@ class TemplateManager:
             f.stem for f in self.template_dir.glob("*.md")
             if not f.name.startswith("_")
         ]
+
+    def _ensure_default_templates(self):
+        """Create default templates if they don't exist"""
+        for name, content in DEFAULT_TEMPLATES.items():
+            template_path = self.template_dir / f"{name}.md"
+            if not template_path.exists():
+                template_path.write_text(content)
+
+        # Also create a basic welcome template
+        welcome_path = self.template_dir / "welcome.md"
+        if not welcome_path.exists():
+            welcome_path.write_text("""# Welcome to {{app_name}}!
+
+Dear {{name}},
+
+Thank you for joining us. We're excited to have you!
+
+## Getting Started
+
+Here are a few things you can do:
+
+1. Explore the features
+2. Check out the documentation
+3. Contact support if you need help
+
+Best regards,
+The {{app_name}} Team
+
+---
+
+*You received this email because you signed up for {{app_name}}.*
+""")
+
+        # Create a simple notification template
+        notification_path = self.template_dir / "notification.md"
+        if not notification_path.exists():
+            notification_path.write_text("""# {{title}}
+
+Dear {{name}},
+
+{{message}}
+
+{{#if action_url}}
+[{{action_text}}]({{action_url}})
+{{/if action_url}}
+
+---
+
+*Sent by BOB Mailer*
+""")
 
 
 # Predefined templates

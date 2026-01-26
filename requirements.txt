@@ -1,32 +1,57 @@
-# BOB Mailer - Minimal Dependencies
-# State-of-the-Art ZeptoMail Integration (2026)
+# BOB Mailer - Break Ordinary Boundaries
+# Enterprise Email System v2.0 Ultimate (2026)
+# Dedicated to: Surendra Singh Chouhan
 
-# Core Dependencies (Minimal - Optimized for ZeptoMail only)
+# =============================================================================
+# Core Dependencies
+# =============================================================================
+
+# Configuration Management
 python-dotenv==1.0.0
 pydantic==2.5.0
 pydantic-settings==2.1.0
 
-# HTTP Client (Required for ZeptoMail API)
+# HTTP Client (ZeptoMail API)
 requests==2.31.0
+urllib3>=2.0.0
 
-# Templates (Optional - for email templates)
+# =============================================================================
+# Template & Rendering
+# =============================================================================
+
+# Template engine
 jinja2==3.1.2
+
+# Markdown support
 markdown==3.5.1
 
-# Logging (Optional - for better logging)
+# =============================================================================
+# System Monitoring (Optional)
+# =============================================================================
+
+# System metrics (CPU, memory, disk) - optional, for detailed health checks
+# Uncomment if needed and your system supports compilation
+# psutil>=5.9.0
+
+# =============================================================================
+# Optional: Enhanced Logging
+# =============================================================================
+
+# Structured logging
 structlog==24.1.0
 
-# Development Dependencies (Install separately for development)
+# =============================================================================
+# Development Dependencies (uncomment for development)
+# =============================================================================
+
 # pytest==7.4.4
 # pytest-cov==4.1.0
 # pytest-asyncio==0.21.1
+# black==24.1.0
+# isort==5.13.0
+# mypy==1.8.0
 
-# Documentation (Optional)
-# premailer==3.10.0  # For CSS inlining in emails
-
-# Queue (Future - when needed)
-# redis==5.0.1
-# celery==5.3.4
-
-# Note: This project is optimized for ZeptoMail only
+# =============================================================================
+# Note: This project uses ZeptoMail only (India region)
 # No multi-provider complexity = Faster, Lighter, Better
+# =============================================================================
