@@ -1,6 +1,6 @@
 """
 BOB Mailer - Break Ordinary Boundaries
-Enterprise Email System v2.1.0 Stable (2026)
+Enterprise Email System v2.2.0 Autonomous (2026)
 
 Dedicated to: Surendra Singh Chouhan
 Philosophy: Nishkaam Karma Yoga (Selfless Service)
@@ -17,12 +17,20 @@ Features:
 - REST API server (CLI command available)
 - Webhook handlers for delivery events (campaign integration)
 - Beautiful CLI interface with all commands
+
+v2.2.0 Autonomous Features:
+- Autonomous scheduler for scheduled campaigns and cleanup
+- Self-healing worker with stale job recovery
+- Automatic bounce/complaint suppression
+- Campaign auto-completion detection
+- Comprehensive audit logging
+- Input sanitization at all entry points
 """
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 __author__ = "Divyanshu Singh Chouhan"
 __license__ = "MIT"
-__codename__ = "Stable Release"
+__codename__ = "Autonomous"
 
 # =============================================================================
 # Configuration
@@ -167,6 +175,46 @@ from .api import (
 )
 
 # =============================================================================
+# Scheduler (v2.2.0 Autonomous)
+# =============================================================================
+from .scheduler import (
+    Scheduler,
+    ScheduledTask,
+    get_scheduler,
+    start_scheduler,
+)
+
+# =============================================================================
+# Audit Logging (v2.2.0 Autonomous)
+# =============================================================================
+from .audit import (
+    AuditLogger,
+    AuditAction,
+    AuditSeverity,
+    AuditEntry,
+    get_audit_logger,
+    audit,
+)
+
+# =============================================================================
+# Input Sanitization (v2.2.0 Autonomous)
+# =============================================================================
+from .sanitize import (
+    SanitizeResult,
+    sanitize_email,
+    sanitize_email_list,
+    sanitize_subject,
+    sanitize_html,
+    sanitize_attachment,
+    sanitize_attachments,
+    sanitize_email_request,
+    is_valid_email,
+    clean_email,
+    clean_subject,
+    clean_html,
+)
+
+# =============================================================================
 # Exports
 # =============================================================================
 __all__ = [
@@ -279,11 +327,40 @@ __all__ = [
     "BOBAPIServer",
     "run_server",
 
+    # Scheduler (v2.2.0)
+    "Scheduler",
+    "ScheduledTask",
+    "get_scheduler",
+    "start_scheduler",
+
+    # Audit (v2.2.0)
+    "AuditLogger",
+    "AuditAction",
+    "AuditSeverity",
+    "AuditEntry",
+    "get_audit_logger",
+    "audit",
+
+    # Sanitization (v2.2.0)
+    "SanitizeResult",
+    "sanitize_email",
+    "sanitize_email_list",
+    "sanitize_subject",
+    "sanitize_html",
+    "sanitize_attachment",
+    "sanitize_attachments",
+    "sanitize_email_request",
+    "is_valid_email",
+    "clean_email",
+    "clean_subject",
+    "clean_html",
+
     # Quick Functions
     "send",
     "enqueue",
     "start_worker",
     "start_api",
+    "start_scheduler",
 ]
 
 

@@ -84,7 +84,7 @@ def print_banner():
 ║                                                                  ║
 ║              {Colors.BOLD_YELLOW}★ Break Ordinary Boundaries ★{Colors.BOLD_CYAN}                    ║
 ║                                                                  ║
-║   {Colors.DIM}Enterprise Email System v2.0{Colors.BOLD_CYAN}                                ║
+║   {Colors.DIM}Enterprise Email System v2.2.0 Autonomous{Colors.BOLD_CYAN}                    ║
 ║   {Colors.DIM}Dedicated to: Surendra Singh Chouhan{Colors.BOLD_CYAN}                        ║
 ║                                                                  ║
 ╚══════════════════════════════════════════════════════════════════╝{Colors.RESET}
@@ -661,6 +661,106 @@ def cmd_api(args):
     return 0
 
 
+def cmd_scheduler(args):
+    """Start autonomous scheduler"""
+    from .scheduler import Scheduler
+
+    setup_logging(args.verbose)
+    print_banner()
+
+    header("Starting Autonomous Scheduler")
+
+    info(f"Tick Interval: {Colors.BOLD}{args.interval}s{Colors.RESET}")
+    print()
+
+    print(f"{Colors.DIM}Autonomous tasks:{Colors.RESET}")
+    print(f"  - Campaign auto-start (every 60s)")
+    print(f"  - Campaign completion check (every 5m)")
+    print(f"  - Job cleanup (every 1h)")
+    print(f"  - Bounce processing (every 5m)")
+    print(f"  - Health monitoring (every 60s)")
+    print(f"  - Stale job recovery (every 2m)")
+    print()
+
+    print(f"{Colors.DIM}Press Ctrl+C to stop{Colors.RESET}")
+    print()
+
+    scheduler = Scheduler(tick_interval=args.interval)
+    scheduler.start(blocking=True)
+    return 0
+
+
+def cmd_audit(args):
+    """Show audit log"""
+    from .audit import get_audit_logger, AuditAction, AuditSeverity
+
+    header("Audit Log")
+
+    try:
+        audit_logger = get_audit_logger()
+
+        # Parse filters
+        action = None
+        if args.action:
+            try:
+                action = AuditAction(args.action)
+            except ValueError:
+                warning(f"Unknown action: {args.action}")
+
+        severity = None
+        if args.severity:
+            try:
+                severity = AuditSeverity(args.severity)
+            except ValueError:
+                warning(f"Unknown severity: {args.severity}")
+
+        # Query entries
+        entries = audit_logger.query(
+            action=action,
+            component=args.component,
+            severity=severity,
+            limit=args.limit
+        )
+
+        if not entries:
+            info("No audit entries found.")
+            return 0
+
+        # Display
+        print()
+        severity_colors = {
+            'debug': Colors.DIM,
+            'info': Colors.WHITE,
+            'warning': Colors.YELLOW,
+            'error': Colors.RED,
+            'critical': Colors.BOLD_RED
+        }
+
+        for entry in entries:
+            color = severity_colors.get(entry.severity.value, Colors.WHITE)
+            ts = entry.timestamp[:19]  # Trim microseconds
+            print(f"  {Colors.DIM}{ts}{Colors.RESET} {color}{entry.severity.value.upper():<8}{Colors.RESET} "
+                  f"{Colors.CYAN}{entry.component:<12}{Colors.RESET} {entry.message}")
+
+        print()
+        info(f"Showing {len(entries)} entries")
+
+        # Stats summary
+        if args.stats:
+            stats = audit_logger.get_stats(hours=24)
+            print(f"\n{Colors.BOLD}Last 24h Stats{Colors.RESET}")
+            print(f"  Total: {stats['total_entries']}")
+            for sev, count in stats['by_severity'].items():
+                color = severity_colors.get(sev, Colors.WHITE)
+                print(f"  {color}{sev}: {count}{Colors.RESET}")
+
+        return 0
+
+    except Exception as e:
+        error(f"Audit error: {e}")
+        return 1
+
+
 def cmd_health(args):
     """Show system health"""
     from .health import get_health_monitor, HealthStatus
@@ -814,6 +914,18 @@ def main():
     p = subparsers.add_parser('health', help='Show system health')
     p.add_argument('--detailed', '-d', action='store_true', help='Show detailed health info')
 
+    # scheduler (v2.2.0)
+    p = subparsers.add_parser('scheduler', help='Start autonomous scheduler')
+    p.add_argument('--interval', '-i', type=float, default=10.0, help='Tick interval (seconds)')
+
+    # audit (v2.2.0)
+    p = subparsers.add_parser('audit', help='Show audit log')
+    p.add_argument('--action', '-a', help='Filter by action (e.g., email.sent)')
+    p.add_argument('--component', '-c', help='Filter by component')
+    p.add_argument('--severity', '-s', help='Filter by severity (debug/info/warning/error/critical)')
+    p.add_argument('--limit', '-l', type=int, default=50, help='Max entries to show')
+    p.add_argument('--stats', action='store_true', help='Show stats summary')
+
     args = parser.parse_args()
 
     # Handle flags
@@ -847,6 +959,8 @@ def main():
         'version': cmd_version,
         'api': cmd_api,
         'health': cmd_health,
+        'scheduler': cmd_scheduler,
+        'audit': cmd_audit,
     }
 
     handler = handlers.get(args.command)

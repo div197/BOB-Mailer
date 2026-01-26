@@ -1,4 +1,4 @@
-# BOB Mailer v2.1.0 Stable
+# BOB Mailer v2.2.0 Autonomous
 
 > **Break Ordinary Boundaries**
 >
@@ -29,6 +29,15 @@
 - **REST API** - Complete API server (no external dependencies)
 - **Webhook Handler** - Process delivery events from ZeptoMail
 - **Beautiful CLI** - Colorful command-line interface
+
+### v2.2.0 Autonomous Features
+
+- **Autonomous Scheduler** - Self-operating campaign execution and cleanup
+- **Self-Healing Worker** - Automatic stale job recovery
+- **Bounce Processing** - Automatic suppression list management
+- **Campaign Auto-Complete** - Detects and marks completed campaigns
+- **Audit Logging** - Comprehensive trail of all operations
+- **Input Sanitization** - Security at all entry points
 
 ---
 
@@ -184,7 +193,7 @@ API Endpoints:
 
 ```
 BOB-Mailer/
-├── src/                       # Main source code (~7,500 lines)
+├── src/                       # Main source code (~9,000 lines)
 │   ├── __init__.py            # Package exports
 │   ├── config.py              # Configuration (Pydantic)
 │   ├── database.py            # SQLite database
@@ -200,7 +209,10 @@ BOB-Mailer/
 │   ├── health.py              # Health monitoring
 │   ├── preview.py             # Email preview
 │   ├── campaigns.py           # Campaign management
-│   └── webhooks.py            # Webhook handler
+│   ├── webhooks.py            # Webhook handler
+│   ├── scheduler.py           # Autonomous scheduler (v2.2.0)
+│   ├── audit.py               # Audit logging (v2.2.0)
+│   └── sanitize.py            # Input sanitization (v2.2.0)
 ├── tests/
 │   └── test_mailer.py         # Test suite (17 tests)
 ├── docs/                      # Documentation
@@ -318,5 +330,5 @@ MIT License - See LICENSE file for details
 
 **जय श्रीकृष्ण!**
 
-*Version: 2.1.0 Stable*
+*Version: 2.2.0 Autonomous*
 *Last Updated: 26 January 2026*
