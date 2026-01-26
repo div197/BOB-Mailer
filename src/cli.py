@@ -645,6 +645,70 @@ def cmd_version(args):
     return 0
 
 
+def cmd_api(args):
+    """Start API server"""
+    from .api import BOBAPIServer
+
+    print_banner()
+    header("Starting API Server")
+
+    info(f"Host: {Colors.BOLD}{args.host}{Colors.RESET}")
+    info(f"Port: {Colors.BOLD}{args.port}{Colors.RESET}")
+    print()
+
+    server = BOBAPIServer(host=args.host, port=args.port)
+    server.start(blocking=True)
+    return 0
+
+
+def cmd_health(args):
+    """Show system health"""
+    from .health import get_health_monitor, HealthStatus
+
+    header("System Health")
+
+    try:
+        monitor = get_health_monitor()
+
+        if args.detailed:
+            health = monitor.check_health(detailed=True)
+        else:
+            health = monitor.check_health(detailed=False)
+
+        # Status with color
+        status_colors = {
+            'healthy': (Colors.BOLD_GREEN, "✓"),
+            'degraded': (Colors.BOLD_YELLOW, "⚠"),
+            'unhealthy': (Colors.BOLD_RED, "✗")
+        }
+        color, icon = status_colors.get(health.status.value, (Colors.WHITE, "•"))
+
+        print(f"\n  Status: {color}{icon} {health.status.value.upper()}{Colors.RESET}")
+        print()
+
+        # Uptime
+        key_value("Uptime", f"{monitor.uptime:.1f}s", 1)
+        print()
+
+        # Components (list of ComponentHealth objects)
+        print(f"  {Colors.BOLD}Components{Colors.RESET}")
+        for component in health.components:
+            is_healthy = component.status == HealthStatus.HEALTHY
+            comp_color = Colors.GREEN if is_healthy else Colors.RED
+            comp_icon = "✓" if is_healthy else "✗"
+            latency = f" ({component.latency_ms:.1f}ms)" if component.latency_ms else ""
+            print(f"    {comp_color}{comp_icon}{Colors.RESET} {component.name}{latency}")
+            if component.message and not is_healthy:
+                print(f"      {Colors.DIM}{component.message}{Colors.RESET}")
+
+        print()
+        return 0 if health.status.value == 'healthy' else 1
+
+    except Exception as e:
+        error(f"Health check failed: {e}")
+        return 1
+
+
 # =============================================================================
 # Main Entry Point
 # =============================================================================
@@ -741,6 +805,15 @@ def main():
     # version
     subparsers.add_parser('version', help='Show version')
 
+    # api
+    p = subparsers.add_parser('api', help='Start REST API server')
+    p.add_argument('--host', '-H', default='0.0.0.0', help='Host to bind')
+    p.add_argument('--port', '-p', type=int, default=8080, help='Port to listen on')
+
+    # health
+    p = subparsers.add_parser('health', help='Show system health')
+    p.add_argument('--detailed', '-d', action='store_true', help='Show detailed health info')
+
     args = parser.parse_args()
 
     # Handle flags
@@ -772,6 +845,8 @@ def main():
         'test': cmd_test,
         'config': cmd_config,
         'version': cmd_version,
+        'api': cmd_api,
+        'health': cmd_health,
     }
 
     handler = handlers.get(args.command)

@@ -1,6 +1,6 @@
 """
 BOB Mailer - Break Ordinary Boundaries
-Enterprise Email System v2.0 Ultimate (2026)
+Enterprise Email System v2.1.0 Stable (2026)
 
 Dedicated to: Surendra Singh Chouhan
 Philosophy: Nishkaam Karma Yoga (Selfless Service)
@@ -9,20 +9,20 @@ Features:
 - Queue-based email processing with SQLite backend
 - Automatic retries with exponential backoff
 - Rate limiting and batch sending
-- Template support with Markdown/HTML
+- Template support with Markdown/HTML (auto-creates defaults)
 - Worker daemon for background processing
-- Campaign management with A/B testing
+- Campaign management with A/B testing (fully integrated)
 - Analytics and metrics tracking
 - Health monitoring and Prometheus metrics
-- REST API server
-- Webhook handlers for delivery events
-- Beautiful CLI interface
+- REST API server (CLI command available)
+- Webhook handlers for delivery events (campaign integration)
+- Beautiful CLI interface with all commands
 """
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 __author__ = "Divyanshu Singh Chouhan"
 __license__ = "MIT"
-__codename__ = "Break Ordinary Boundaries"
+__codename__ = "Stable Release"
 
 # =============================================================================
 # Configuration

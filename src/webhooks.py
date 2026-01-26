@@ -298,11 +298,22 @@ class WebhookHandler:
             campaign_id = event_data.get('campaign_id')
 
             # Parse client_reference if structured
+            # Formats supported:
+            #   - "campaign:{campaign_id}:{email}" - from campaign sends
+            #   - "{job_id}" - simple job reference
+            #   - "{job_id}:{campaign_id}" - job with campaign
             if client_ref and ':' in client_ref:
                 parts = client_ref.split(':')
-                if len(parts) >= 2:
+                if parts[0] == 'campaign' and len(parts) >= 2:
+                    # Campaign format: campaign:{campaign_id}:{email}
+                    campaign_id = campaign_id or parts[1]
+                elif len(parts) >= 2:
+                    # Legacy format: {job_id}:{campaign_id}
                     job_id = job_id or parts[0]
-                    campaign_id = campaign_id or parts[1] if len(parts) > 1 else None
+                    campaign_id = campaign_id or parts[1]
+            elif client_ref:
+                # Simple job_id reference
+                job_id = job_id or client_ref
 
             event = WebhookEvent(
                 id=event_id,

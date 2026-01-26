@@ -715,8 +715,78 @@ class CampaignManager:
         # Create recipient records if not already done
         self._create_recipient_records(campaign)
 
+        # Enqueue emails for all recipients
+        self._enqueue_campaign_emails(campaign)
+
         logger.info(f"Started campaign {campaign_id}")
         return campaign
+
+    def _enqueue_campaign_emails(self, campaign: Campaign):
+        """Enqueue emails for all campaign recipients"""
+        from .queue import get_queue, JobPriority
+
+        queue = get_queue()
+
+        # Step 1: Fetch all pending recipients (close connection after)
+        recipients_data = []
+        with self._connection() as conn:
+            rows = conn.execute("""
+                SELECT email, variant_id FROM campaign_recipients
+                WHERE campaign_id = ? AND status = 'pending'
+            """, (campaign.id,)).fetchall()
+
+            for row in rows:
+                email = row['email']
+                variant_id = row['variant_id']
+
+                # Get variant-specific content if A/B testing
+                subject = campaign.subject
+                html_content = campaign.html_content
+
+                if variant_id and campaign.variants:
+                    for variant in campaign.variants:
+                        if variant.id == variant_id:
+                            if variant.type == VariantType.SUBJECT:
+                                subject = variant.value
+                            elif variant.type == VariantType.CONTENT:
+                                html_content = variant.value
+                            break
+
+                recipients_data.append({
+                    'email': email,
+                    'subject': subject,
+                    'html_content': html_content
+                })
+
+        # Step 2: Enqueue emails (uses its own connection)
+        job_updates = []
+        for data in recipients_data:
+            job = queue.enqueue(
+                to=data['email'],
+                subject=data['subject'],
+                html=data['html_content'],
+                text=campaign.text_content,
+                from_email=campaign.from_email,
+                from_name=campaign.from_name,
+                reply_to=campaign.reply_to,
+                track_clicks=campaign.track_clicks,
+                track_opens=campaign.track_opens,
+                client_reference=f"campaign:{campaign.id}:{data['email']}",
+                priority=JobPriority.NORMAL.value
+            )
+            job_updates.append((job.id, campaign.id, data['email']))
+
+        # Step 3: Update recipient records with job_ids
+        with self._connection() as conn:
+            for job_id, campaign_id, email in job_updates:
+                conn.execute("""
+                    UPDATE campaign_recipients
+                    SET job_id = ?, status = 'queued'
+                    WHERE campaign_id = ? AND email = ?
+                """, (job_id, campaign_id, email))
+            conn.commit()
+
+        logger.info(f"Enqueued {len(recipients_data)} emails for campaign {campaign.id}")
 
     def _create_recipient_records(self, campaign: Campaign):
         """Create recipient tracking records"""

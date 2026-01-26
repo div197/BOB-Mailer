@@ -350,16 +350,39 @@ def send_batch(request: Request):
     if not recipients:
         return error_response('Recipients list required', 400)
 
+    # Get shared subject/content or per-recipient
+    shared_subject = data.get('subject', '')
+    shared_html = data.get('html', '')
+    shared_text = data.get('text')
+
     try:
         from .sender import ZeptoMailer
 
         mailer = ZeptoMailer()
-        results = mailer.send_batch(
-            recipients=recipients,
-            subject=data.get('subject', ''),
-            html=data.get('html', ''),
-            text=data.get('text')
-        )
+
+        # Build emails list for send_batch
+        # Recipients can be strings or dicts with personalization
+        emails = []
+        for recipient in recipients:
+            if isinstance(recipient, str):
+                # Simple email string
+                emails.append({
+                    'to': recipient,
+                    'subject': shared_subject,
+                    'html': shared_html,
+                    'text': shared_text
+                })
+            elif isinstance(recipient, dict):
+                # Dict with possible personalization
+                email_addr = recipient.get('email') or recipient.get('to')
+                emails.append({
+                    'to': email_addr,
+                    'subject': recipient.get('subject', shared_subject),
+                    'html': recipient.get('html', shared_html),
+                    'text': recipient.get('text', shared_text)
+                })
+
+        results = mailer.send_batch(emails=emails)
 
         return success_response({
             'total': len(results),

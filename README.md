@@ -1,4 +1,4 @@
-# BOB Mailer v2.0 Ultimate
+# BOB Mailer v2.1.0 Stable
 
 > **Break Ordinary Boundaries**
 >
@@ -141,6 +141,12 @@ python -m src.cli enqueue --to user@example.com --subject "Hi" --priority high
 # Start background worker
 python -m src.cli worker
 
+# Start REST API server
+python -m src.cli api --port 8080
+
+# Show system health
+python -m src.cli health --detailed
+
 # Show statistics
 python -m src.cli stats
 
@@ -158,6 +164,9 @@ from src import start_api
 
 # Start REST API server
 start_api(port=8080)
+
+# Or via CLI
+# python -m src.cli api --port 8080
 ```
 
 API Endpoints:
@@ -309,5 +318,5 @@ MIT License - See LICENSE file for details
 
 **जय श्रीकृष्ण!**
 
-*Version: 2.0.0 Ultimate - Republic Day Edition*
+*Version: 2.1.0 Stable*
 *Last Updated: 26 January 2026*
