@@ -1,6 +1,8 @@
-# BOB Mailer 📧
+# BOB Mailer v2.0 Ultimate
 
-> **Specialized Email/Notification System for BOB-Suru Educational Ecosystem**
+> **Break Ordinary Boundaries**
+>
+> Enterprise-Grade Autonomous Email System
 >
 > *"न हि ज्ञानेन सदृशं पवित्रमिह विद्यते"*
 >
@@ -9,247 +11,303 @@
 
 ---
 
-## 🕉️ Project Vision
+## Overview
 
-**BOB Mailer** is a specialized email and notification system designed to serve the educational ecosystem. It may integrate with NCERT Classes service when needed.
+**BOB Mailer** is an enterprise-grade autonomous email system built for scale and reliability. It provides a complete solution for email delivery, queue management, campaign handling, analytics, and more.
 
-### Purpose
+### Key Features
 
-- Send educational notifications to students
-- Deliver daily current affairs via email
-- Notify about exam updates, admit cards, results
-- Support WhatsApp/Telegram integration (future)
-- Queue-based email processing
-- Template management system
-
----
-
-## 🏗️ Architecture
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    BOB MAILER ARCHITECTURE                        │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                 │
-│  NCERT CLASSES (Optional Integration)                            │
-│       │                                                         │
-│       ↓                                                         │
-│  ┌──────────────┐     ┌──────────────┐     ┌──────────────┐   │
-│  │   QUEUE      │────▶│  WORKER      │────▶│   SENDER     │   │
-│  │  (Redis/DB)  │     │  (Python)    │     │ (SMTP/API)   │   │
-│  └──────────────┘     └──────────────┘     └──────────────┘   │
-│                                 │                  │            │
-│                                 ↓                  ↓            │
-│                        ┌──────────────┐     ┌──────────────┐   │
-│                        │  TEMPLATES   │     │   EMAIL      │   │
-│                        │  (Markdown)  │     │  PROVIDERS   │   │
-│                        └──────────────┘     │ • ZeptoMail  │   │
-│                                             │ • SendGrid   │   │
-│                                             │ • AWS SES    │   │
-│                                             └──────────────┘   │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
-```
+- **Queue-based Processing** - SQLite-backed job queue with priorities
+- **Automatic Retries** - Exponential backoff for failed deliveries
+- **Rate Limiting** - Token bucket algorithm prevents API throttling
+- **Batch Sending** - Efficient bulk email delivery
+- **Template Support** - Markdown/HTML templates with personalization
+- **Worker Daemon** - Background processing with graceful shutdown
+- **Campaign Management** - Full campaign system with A/B testing
+- **Analytics & Metrics** - Email tracking and Prometheus-compatible metrics
+- **Health Monitoring** - System health checks and K8s probes
+- **REST API** - Complete API server (no external dependencies)
+- **Webhook Handler** - Process delivery events from ZeptoMail
+- **Beautiful CLI** - Colorful command-line interface
 
 ---
 
-## 📁 Project Structure
+## Architecture
 
 ```
-bob-mailer/
-├── src/                    # Source code
-│   ├── __init__.py
-│   ├── queue.py            # Queue management
-│   ├── worker.py           # Email worker
-│   ├── sender.py           # Email sender (SMTP/API)
-│   ├── templates.py        # Template manager
-│   └── config.py           # Configuration
-├── tests/                  # Tests
-│   └── test_mailer.py
-├── docs/                   # Documentation
-│   └── API.md
-├── scripts/                # Utility scripts
-│   └── setup.sh
-├── requirements.txt        # Python dependencies
-├── .env.example            # Environment variables template
-├── .gitignore              # Git ignore rules
-├── README.md               # This file
-└── LICENSE                 # MIT License
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                    BOB MAILER v2.0 ULTIMATE ARCHITECTURE                     │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│   ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐               │
+│   │   CLI    │   │   API    │   │ WEBHOOKS │   │ CAMPAIGNS│               │
+│   │ (cli.py) │   │ (api.py) │   │(webhooks)│   │(campaigns│               │
+│   └────┬─────┘   └────┬─────┘   └────┬─────┘   └────┬─────┘               │
+│        │              │              │              │                       │
+│        └──────────────┴──────────────┴──────────────┘                       │
+│                              │                                              │
+│                              ▼                                              │
+│   ┌──────────────────────────────────────────────────────────────────┐     │
+│   │                         CORE LAYER                                │     │
+│   │  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────────────┐ │     │
+│   │  │  QUEUE   │  │  SENDER  │  │  WORKER  │  │    ANALYTICS     │ │     │
+│   │  │(queue.py)│  │(sender.py│  │(worker.py│  │  (analytics.py)  │ │     │
+│   │  └────┬─────┘  └────┬─────┘  └────┬─────┘  └────────┬─────────┘ │     │
+│   └───────┼─────────────┼─────────────┼─────────────────┼───────────┘     │
+│           │             │             │                 │                   │
+│           └─────────────┴─────────────┴─────────────────┘                   │
+│                              │                                              │
+│                              ▼                                              │
+│   ┌──────────────────────────────────────────────────────────────────┐     │
+│   │                       DATA LAYER                                  │     │
+│   │  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────────────┐ │     │
+│   │  │ DATABASE │  │TEMPLATES │  │VALIDATORS│  │   EXCEPTIONS     │ │     │
+│   │  │ (SQLite) │  │(Markdown)│  │  (RFC)   │  │  (Error Codes)   │ │     │
+│   │  └──────────┘  └──────────┘  └──────────┘  └──────────────────┘ │     │
+│   └──────────────────────────────────────────────────────────────────┘     │
+│                              │                                              │
+│                              ▼                                              │
+│                     ┌──────────────┐                                        │
+│                     │  ZEPTOMAIL   │                                        │
+│                     │  API (.in)   │                                        │
+│                     └──────────────┘                                        │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 🚀 Quick Start
+## Quick Start
 
-### 1. Installation
+### Installation
 
 ```bash
 # Clone repository
 git clone https://github.com/MirchiBada/BOB-Mailer.git
 cd BOB-Mailer
 
-# Create virtual environment
-python3 -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\activate
-
 # Install dependencies
 pip install -r requirements.txt
-```
 
-### 2. Configuration
-
-```bash
-# Copy environment template
+# Configure
 cp .env.example .env
-
-# Edit with your credentials
-nano .env
+# Edit .env with your ZeptoMail API key
 ```
 
-### 3. Run
+### Configuration
 
 ```bash
-# Start email worker
-python src/worker.py
-
-# Send test email
-python -m src.sender --test
+# Required environment variables
+ZEPOMAIL_API_KEY=your_api_key_here
+ZEPOMAIL_FROM_EMAIL=your-sender@domain.com
 ```
 
----
-
-## 📧 Features
-
-### Current
-- [ ] Queue-based email processing
-- [ ] Multiple email providers (ZeptoMail, SendGrid, AWS SES)
-- [ ] Template system (Markdown → HTML)
-- [ ] Email verification and bounce handling
-- [ ] Rate limiting and throttling
-- [ ] Webhook notifications
-
-### Future
-- [ ] NCERT Classes integration
-- [ ] WhatsApp notifications
-- [ ] Telegram bot integration
-- [ ] Email analytics dashboard
-- [ ] A/B testing for email templates
-
----
-
-## 🔧 Environment Variables
-
-```bash
-# Email Provider
-SMTP_HOST=smtp.zepomail.com
-SMTP_PORT=587
-SMTP_USER=your-email@example.com
-SMTP_PASS=your-password
-
-# API Keys
-ZEPOMAIL_API_KEY=your_api_key
-SENDGRID_API_KEY=your_api_key
-
-# Queue
-REDIS_URL=redis://localhost:6379/0
-
-# App
-DEBUG=False
-LOG_LEVEL=INFO
-```
-
----
-
-## 📊 Integration with NCERT Classes
+### Basic Usage
 
 ```python
-# Example integration
-from bob_mailer import Mailer
+from src import send, enqueue, start_worker
 
-mailer = Mailer()
-
-# Notify students about new NCERT content
-mailer.send(
-    to="student@example.com",
-    template="ncert_update",
-    data={
-        "class": 10,
-        "subject": "Mathematics",
-        "chapter": "Trigonometry",
-        "url": "https://abcsteps.com/ncert/class10/maths/trigonometry"
-    }
+# Send email immediately
+result = send(
+    to="user@example.com",
+    subject="Hello from BOB!",
+    html="<h1>Welcome!</h1><p>Your account is ready.</p>"
 )
+
+# Or queue for background processing
+job = enqueue(
+    to="user@example.com",
+    subject="Hello from BOB!",
+    html="<h1>Welcome!</h1>",
+    priority=3  # HIGH priority
+)
+
+# Start worker (run in separate terminal)
+start_worker()
+```
+
+### CLI Usage
+
+```bash
+# Send test email
+python -m src.cli test --to your@email.com
+
+# Send immediately
+python -m src.cli send --to user@example.com --subject "Hi" --html "<h1>Hello</h1>"
+
+# Queue for worker
+python -m src.cli enqueue --to user@example.com --subject "Hi" --priority high
+
+# Start background worker
+python -m src.cli worker
+
+# Show statistics
+python -m src.cli stats
+
+# Show analytics
+python -m src.cli analytics
+
+# Show configuration
+python -m src.cli config
+```
+
+### API Server
+
+```python
+from src import start_api
+
+# Start REST API server
+start_api(port=8080)
+```
+
+API Endpoints:
+- `GET /api/health` - Health check
+- `GET /api/version` - Version info
+- `POST /api/send` - Send email
+- `POST /api/queue/enqueue` - Queue email
+- `GET /api/queue/stats` - Queue statistics
+- `GET /api/analytics` - Analytics data
+- `GET /api/metrics` - Prometheus metrics
+
+---
+
+## Project Structure
+
+```
+BOB-Mailer/
+├── src/                       # Main source code (~7,500 lines)
+│   ├── __init__.py            # Package exports
+│   ├── config.py              # Configuration (Pydantic)
+│   ├── database.py            # SQLite database
+│   ├── queue.py               # Email queue system
+│   ├── sender.py              # ZeptoMailer
+│   ├── worker.py              # Background worker
+│   ├── templates.py           # Template manager
+│   ├── cli.py                 # CLI interface
+│   ├── api.py                 # REST API server
+│   ├── exceptions.py          # Exception hierarchy
+│   ├── validators.py          # Email validation
+│   ├── analytics.py           # Metrics tracking
+│   ├── health.py              # Health monitoring
+│   ├── preview.py             # Email preview
+│   ├── campaigns.py           # Campaign management
+│   └── webhooks.py            # Webhook handler
+├── tests/
+│   └── test_mailer.py         # Test suite (17 tests)
+├── docs/                      # Documentation
+├── templates/                 # Email templates
+├── requirements.txt           # Dependencies
+├── .env.example               # Environment template
+├── CLAUDE.md                  # AI assistant guide
+└── README.md                  # This file
 ```
 
 ---
 
-## 🧪 Testing
+## Testing
 
 ```bash
-# Run all tests
-pytest tests/
-
-# Run with coverage
-pytest --cov=src tests/
-```
-
----
-
-## 📝 Development Workflow
-
-```bash
-# 1. Create feature branch
-git checkout -b feature/your-feature
-
-# 2. Make changes and test
+# Run comprehensive test suite (17 tests)
 python tests/test_mailer.py
 
-# 3. Commit changes
-git add .
-git commit -m "feat: add your feature"
-
-# 4. Push to GitHub
-git push origin feature/your-feature
-
-# 5. Create Pull Request
+# Output:
+# ======================================================================
+#   BOB Mailer - Test Suite v2.0 Ultimate
+#   Break Ordinary Boundaries
+#   Republic Day Edition - 26 January 2026
+# ======================================================================
+# ...
+# Total: 17/17 tests passed (100.0%)
+# ✓ All tests passed! BOB Mailer v2.0 Ultimate is ready!
 ```
 
 ---
 
-## 🙏 Philosophy
+## Campaign Management
+
+```python
+from src import get_campaign_manager, VariantType
+
+manager = get_campaign_manager()
+
+# Create campaign
+campaign = manager.create(
+    name="Weekly Newsletter",
+    subject="Weekly Update",
+    html_content="<h1>This Week at BOB</h1>...",
+    recipients=["user1@example.com", "user2@example.com"]
+)
+
+# Add A/B test variant
+manager.add_variant(
+    campaign.id,
+    name="Subject B",
+    variant_type=VariantType.SUBJECT,
+    value="Special Edition: Weekly Update"
+)
+
+# Start campaign
+manager.start(campaign.id)
+
+# Get results
+results = manager.calculate_ab_results(campaign.id)
+print(f"Winner: {results['winner']['name']}")
+```
+
+---
+
+## Environment Variables
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `ZEPOMAIL_API_KEY` | Yes | - | ZeptoMail API Token |
+| `ZEPOMAIL_FROM_EMAIL` | No | noreply@example.com | Sender email |
+| `ZEPOMAIL_FROM_NAME` | No | BOB Mailer | Sender name |
+| `ZEPOMAIL_API_URL` | No | https://api.zeptomail.in/v1.1/email | API endpoint |
+| `RATE_LIMIT_PER_SECOND` | No | 10 | Rate limit per second |
+| `RATE_LIMIT_PER_MINUTE` | No | 100 | Rate limit per minute |
+| `MAX_RETRIES` | No | 3 | Retry attempts |
+| `RETRY_DELAY` | No | 1.0 | Base retry delay (seconds) |
+
+---
+
+## Philosophy
 
 > *"कर्मण्येवाधिकारस्ते मा फलेषु कदाचन"*
 > "You have the right to action alone, never to its fruits"
 
 This project follows **Nishkaam Karma Yoga**:
-- Selfless service to students
+- Selfless service
 - Quality communication
-- Ethical email practices (no spam)
+- Ethical email practices
 - Transparent opt-in/opt-out
 
 ---
 
-## 📄 License
+## Technical Notes
+
+1. **ZeptoMail India Region** - Uses `api.zeptomail.in` (not .com)
+2. **No Redis Required** - SQLite handles everything
+3. **No External Dependencies** for API - Uses Python's http.server
+4. **Graceful Shutdown** - Worker handles SIGINT/SIGTERM
+
+---
+
+## License
 
 MIT License - See LICENSE file for details
 
 ---
 
-## 🤝 Contributing
+## Contact
 
-Contributions welcome! Please read our guidelines before submitting PRs.
-
----
-
-## 📞 Contact
-
-- **Project Owner**: Surendra Singh Chouhan
+- **Dedicated to**: Surendra Singh Chouhan
 - **Lead Developer**: Divyanshu Singh Chouhan
 - **Repository**: https://github.com/MirchiBada/BOB-Mailer
 
 ---
 
-**जय श्रीकृष्ण!** 🙏
+**जय श्रीकृष्ण!**
 
-*Last Updated: January 20, 2026*
-*Version: 0.1.0 - Development*
+*Version: 2.0.0 Ultimate - Republic Day Edition*
+*Last Updated: 26 January 2026*

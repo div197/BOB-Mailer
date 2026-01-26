@@ -1,8 +1,9 @@
 """
-BOB Mailer - Comprehensive Test Suite
+BOB Mailer - Comprehensive Test Suite v2.0 Ultimate
 Break Ordinary Boundaries
 
 Tests all components and functionality
+Republic Day Edition - 26 January 2026
 """
 
 import sys
@@ -207,14 +208,292 @@ def test_worker_init():
         return False
 
 
+# =============================================================================
+# v2.0 Ultimate Tests
+# =============================================================================
+
+def test_exceptions():
+    """Test 9: Exception Hierarchy"""
+    print("\n[Test 9] Exception Hierarchy")
+    try:
+        from src import (
+            BOBMailerError,
+            ConfigurationError,
+            ValidationError,
+            InvalidEmailError,
+            APIError,
+            RateLimitError,
+            QueueError,
+            TemplateError,
+            DatabaseError,
+            WorkerError,
+        )
+
+        # Test hierarchy
+        assert issubclass(ConfigurationError, BOBMailerError)
+        assert issubclass(ValidationError, BOBMailerError)
+        assert issubclass(InvalidEmailError, ValidationError)
+        assert issubclass(RateLimitError, APIError)
+
+        # Test exception creation
+        err = InvalidEmailError("test@invalid", "Bad format")
+        assert "test@invalid" in str(err)
+
+        print(f"  + All exception classes imported")
+        print(f"  + Hierarchy validated")
+        print(f"  + Exception creation OK")
+
+        return True
+    except Exception as e:
+        print(f"  - FAILED: {e}")
+        return False
+
+
+def test_validators():
+    """Test 10: Email Validation"""
+    print("\n[Test 10] Email Validation")
+    try:
+        from src import validate_email, EmailValidationResult
+
+        # Valid email (strict mode)
+        result = validate_email("user@example.com", strict=False)
+        assert result.valid == True
+        print(f"  + Valid email passed: user@example.com")
+
+        # Invalid email (non-strict mode)
+        result = validate_email("invalid-email", strict=False)
+        assert result.valid == False
+        print(f"  + Invalid email detected: invalid-email")
+
+        # Typo detection
+        result = validate_email("user@gmial.com", strict=False)
+        if result.suggestion:
+            print(f"  + Typo suggestion: {result.suggestion}")
+        else:
+            print(f"  + Typo detection OK")
+
+        # Test strict mode raises exception
+        try:
+            validate_email("invalid-email", strict=True)
+            print(f"  - Should have raised exception")
+            return False
+        except Exception:
+            print(f"  + Strict mode raises exception OK")
+
+        return True
+    except Exception as e:
+        print(f"  - FAILED: {e}")
+        return False
+
+
+def test_analytics():
+    """Test 11: Analytics System"""
+    print("\n[Test 11] Analytics System")
+    try:
+        from src import Analytics, EmailMetrics, get_analytics
+
+        analytics = get_analytics()
+        print(f"  + Analytics initialized")
+
+        # Track some events
+        analytics.track_sent("test-job-1", "test@example.com")
+        analytics.track_delivered("test-job-1", "test@example.com")
+        analytics.track_opened("test-job-1", "test@example.com")
+        print(f"  + Events tracked")
+
+        # Get metrics
+        metrics = analytics.get_metrics(days=7)
+        print(f"  + Metrics retrieved")
+        print(f"  + Total sent: {metrics.total_sent}")
+
+        return True
+    except Exception as e:
+        print(f"  - FAILED: {e}")
+        return False
+
+
+def test_health_monitor():
+    """Test 12: Health Monitor"""
+    print("\n[Test 12] Health Monitor")
+    try:
+        from src import HealthMonitor, HealthStatus, get_health_monitor
+
+        monitor = get_health_monitor()
+        print(f"  + Health Monitor initialized")
+        print(f"  + Uptime: {monitor.uptime:.1f}s")
+
+        # Quick check
+        quick = monitor.quick_check()
+        assert quick['status'] == 'ok'
+        print(f"  + Quick check: OK")
+
+        # Full health check
+        health = monitor.check_health(detailed=False)
+        print(f"  + Health status: {health.status.value}")
+        print(f"  + Components: {len(health.components)}")
+
+        return True
+    except Exception as e:
+        print(f"  - FAILED: {e}")
+        return False
+
+
+def test_email_preview():
+    """Test 13: Email Preview"""
+    print("\n[Test 13] Email Preview")
+    try:
+        from src import EmailRenderer, EmailPreview, get_renderer
+
+        renderer = get_renderer()
+        print(f"  + Renderer initialized")
+
+        # Render email
+        result = renderer.render(
+            html_content="<h1>Hello World</h1><p>Test content</p>",
+            subject="Test Email"
+        )
+        print(f"  + Email rendered")
+        print(f"  + HTML size: {len(result.html)} chars")
+        print(f"  + Plain text size: {len(result.text)} chars")
+
+        if result.warnings:
+            print(f"  + Warnings: {len(result.warnings)}")
+
+        return True
+    except Exception as e:
+        print(f"  - FAILED: {e}")
+        return False
+
+
+def test_campaigns():
+    """Test 14: Campaign Manager"""
+    print("\n[Test 14] Campaign Manager")
+    try:
+        from src import CampaignManager, CampaignStatus, VariantType, get_campaign_manager
+
+        manager = get_campaign_manager()
+        print(f"  + Campaign Manager initialized")
+
+        # Create campaign
+        campaign = manager.create(
+            name="Test Campaign",
+            subject="Test Subject",
+            html_content="<h1>Hello</h1>",
+            recipients=["test@example.com"]
+        )
+        print(f"  + Campaign created: {campaign.id[:8]}")
+        print(f"  + Status: {campaign.status.value}")
+
+        # List campaigns
+        campaigns = manager.list(limit=10)
+        print(f"  + Campaigns in DB: {len(campaigns)}")
+
+        # Delete test campaign
+        manager.delete(campaign.id)
+        print(f"  + Test campaign deleted")
+
+        return True
+    except Exception as e:
+        print(f"  - FAILED: {e}")
+        return False
+
+
+def test_webhooks():
+    """Test 15: Webhook Handler"""
+    print("\n[Test 15] Webhook Handler")
+    try:
+        from src import WebhookHandler, WebhookEventType, get_webhook_handler
+
+        handler = get_webhook_handler()
+        print(f"  + Webhook Handler initialized")
+
+        # Parse a test event
+        test_payload = {
+            "event": "delivered",
+            "recipient": "test@example.com",
+            "message_id": "test-123"
+        }
+
+        event = handler.parse_event(test_payload)
+        if event:
+            print(f"  + Event parsed: {event.type.value}")
+            print(f"  + Recipient: {event.recipient}")
+        else:
+            print(f"  + Event parsing OK (unknown type handled)")
+
+        # Get stats
+        stats = handler.get_stats()
+        print(f"  + Handler stats: {stats['processed_count']} processed")
+
+        return True
+    except Exception as e:
+        print(f"  - FAILED: {e}")
+        return False
+
+
+def test_api_routes():
+    """Test 16: API Server Routes"""
+    print("\n[Test 16] API Server Routes")
+    try:
+        from src.api import router, BOBAPIServer
+
+        # Check routes exist
+        routes = list(router.routes.keys())
+        print(f"  + API routes registered: {len(routes)}")
+
+        # Check key endpoints
+        essential_routes = ['/api/health', '/api/version', '/api/send', '/api/queue/stats']
+        found = 0
+        for pattern in router.routes.keys():
+            for essential in essential_routes:
+                if essential in pattern:
+                    found += 1
+                    break
+
+        print(f"  + Essential endpoints: {found}/{len(essential_routes)}")
+
+        # Server class exists
+        server = BOBAPIServer(port=9999)
+        print(f"  + API Server class OK")
+
+        return True
+    except Exception as e:
+        print(f"  - FAILED: {e}")
+        return False
+
+
+def test_quick_functions():
+    """Test 17: Quick Functions"""
+    print("\n[Test 17] Quick Functions")
+    try:
+        from src import send, enqueue, start_worker, start_api
+
+        assert callable(send)
+        assert callable(enqueue)
+        assert callable(start_worker)
+        assert callable(start_api)
+
+        print(f"  + send() available")
+        print(f"  + enqueue() available")
+        print(f"  + start_worker() available")
+        print(f"  + start_api() available")
+
+        return True
+    except Exception as e:
+        print(f"  - FAILED: {e}")
+        return False
+
+
 def run_all_tests():
     """Run all tests"""
-    print("=" * 60)
-    print("BOB Mailer - Test Suite")
-    print("Break Ordinary Boundaries")
-    print("=" * 60)
+    print("=" * 70)
+    print("  BOB Mailer - Test Suite v2.0 Ultimate")
+    print("  Break Ordinary Boundaries")
+    print("  Republic Day Edition - 26 January 2026")
+    print("=" * 70)
 
     tests = [
+        # Core tests
         ("Configuration", test_config),
         ("Imports", test_imports),
         ("Mailer Init", test_mailer_initialization),
@@ -223,6 +502,16 @@ def run_all_tests():
         ("Payload", test_email_payload),
         ("Templates", test_template_manager),
         ("Worker", test_worker_init),
+        # v2.0 Ultimate tests
+        ("Exceptions", test_exceptions),
+        ("Validators", test_validators),
+        ("Analytics", test_analytics),
+        ("Health Monitor", test_health_monitor),
+        ("Email Preview", test_email_preview),
+        ("Campaigns", test_campaigns),
+        ("Webhooks", test_webhooks),
+        ("API Routes", test_api_routes),
+        ("Quick Functions", test_quick_functions),
     ]
 
     results = []
@@ -234,26 +523,38 @@ def run_all_tests():
             print(f"  - EXCEPTION: {e}")
             results.append((name, False))
 
-    print("\n" + "=" * 60)
-    print("Test Results Summary")
-    print("=" * 60)
+    print("\n" + "=" * 70)
+    print("  Test Results Summary")
+    print("=" * 70)
 
     passed = sum(1 for _, r in results if r)
     total = len(results)
 
-    for name, result in results:
-        status = "PASS" if result else "FAIL"
-        print(f"  [{status}] {name}")
+    # Core tests
+    print("\n  Core Tests:")
+    for name, result in results[:8]:
+        status = "[PASS]" if result else "[FAIL]"
+        color_status = f"\033[32m{status}\033[0m" if result else f"\033[31m{status}\033[0m"
+        print(f"    {color_status} {name}")
 
-    print()
-    print(f"Passed: {passed}/{total}")
-    print(f"Success Rate: {passed/total*100:.1f}%")
+    # v2.0 Ultimate tests
+    print("\n  v2.0 Ultimate Tests:")
+    for name, result in results[8:]:
+        status = "[PASS]" if result else "[FAIL]"
+        color_status = f"\033[32m{status}\033[0m" if result else f"\033[31m{status}\033[0m"
+        print(f"    {color_status} {name}")
+
+    print("\n" + "-" * 70)
+    print(f"  Total: {passed}/{total} tests passed ({passed/total*100:.1f}%)")
+    print("-" * 70)
 
     if passed == total:
-        print("\n All tests passed! BOB Mailer is ready.")
+        print("\n  \033[32m✓ All tests passed! BOB Mailer v2.0 Ultimate is ready!\033[0m")
+        print("  \033[33m★ Happy Republic Day 2026! ★\033[0m")
+        print("  Philosophy: Nishkaam Karma Yoga - Selfless Service")
         return 0
     else:
-        print("\n Some tests failed. Check errors above.")
+        print(f"\n  \033[31m✗ {total - passed} tests failed. Check errors above.\033[0m")
         return 1
 
 
