@@ -30,7 +30,7 @@ v2.2.0 Autonomous Features:
 __version__ = "2.2.0"
 __author__ = "Divyanshu Singh Chouhan"
 __license__ = "MIT"
-__codename__ = "Autonomous"
+__codename__ = "Ultimate Stable"
 
 # =============================================================================
 # Configuration

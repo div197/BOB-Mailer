@@ -1,4 +1,4 @@
-# BOB Mailer v2.2.0 Autonomous
+# BOB Mailer v2.2.0 Ultimate Stable
 
 > **Break Ordinary Boundaries**
 >
@@ -164,6 +164,12 @@ python -m src.cli analytics
 
 # Show configuration
 python -m src.cli config
+
+# Start autonomous scheduler (v2.2.0)
+python -m src.cli scheduler
+
+# View audit log (v2.2.0)
+python -m src.cli audit --stats
 ```
 
 ### API Server
@@ -330,5 +336,5 @@ MIT License - See LICENSE file for details
 
 **जय श्रीकृष्ण!**
 
-*Version: 2.2.0 Autonomous*
+*Version: 2.2.0 Ultimate Stable*
 *Last Updated: 26 January 2026*
