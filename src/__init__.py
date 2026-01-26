@@ -1,6 +1,6 @@
 """
 BOB Mailer - Break Ordinary Boundaries
-Enterprise Email System v2.2.0 Autonomous (2026)
+Enterprise Email System v2.3.0 Beta (2026)
 
 Dedicated to: Surendra Singh Chouhan
 Philosophy: Nishkaam Karma Yoga (Selfless Service)
@@ -25,12 +25,18 @@ v2.2.0 Autonomous Features:
 - Campaign auto-completion detection
 - Comprehensive audit logging
 - Input sanitization at all entry points
+
+v2.3.0 Beta Features:
+- Fixed scheduler datetime parsing bugs
+- Fixed health monitor database/rate_limiter checks
+- Integrated bounce suppression with worker sending
+- Full campaign CLI (list, create, show, start, pause, resume, delete, add-recipient, add-variant)
 """
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 __author__ = "Divyanshu Singh Chouhan"
 __license__ = "MIT"
-__codename__ = "Ultimate Stable"
+__codename__ = "Beta"
 
 # =============================================================================
 # Configuration

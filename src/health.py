@@ -115,7 +115,7 @@ class HealthMonitor:
             db = get_database()
 
             # Test query
-            with db._connection() as conn:
+            with db.connection() as conn:
                 conn.execute("SELECT 1").fetchone()
 
             latency = (time.time() - start) * 1000
@@ -242,8 +242,8 @@ class HealthMonitor:
             from .database import get_rate_limiter
             limiter = get_rate_limiter()
 
-            # Check if we're being rate limited
-            can_send = limiter.check_limit("health_check")
+            # Check if we're being rate limited (use per-second limit for quick check)
+            can_send = limiter.check_limit("second", settings.rate_limit_per_second, 1)
 
             latency = (time.time() - start) * 1000
 

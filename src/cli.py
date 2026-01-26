@@ -810,6 +810,233 @@ def cmd_health(args):
 
 
 # =============================================================================
+# Campaign Commands (v2.3.0)
+# =============================================================================
+
+def cmd_campaign(args):
+    """Campaign management commands"""
+    from .campaigns import get_campaign_manager, CampaignStatus, VariantType
+
+    manager = get_campaign_manager()
+
+    if args.action == 'list':
+        header("Campaigns")
+
+        status_filter = None
+        if args.status:
+            try:
+                status_filter = CampaignStatus(args.status)
+            except ValueError:
+                warning(f"Unknown status: {args.status}")
+
+        campaigns = manager.list(status=status_filter, limit=args.limit or 20)
+
+        if not campaigns:
+            info("No campaigns found.")
+            return 0
+
+        print()
+        status_colors = {
+            'draft': Colors.DIM,
+            'scheduled': Colors.BLUE,
+            'running': Colors.CYAN,
+            'paused': Colors.YELLOW,
+            'completed': Colors.GREEN,
+            'cancelled': Colors.RED
+        }
+
+        for c in campaigns:
+            color = status_colors.get(c.status.value, Colors.WHITE)
+            recipients_count = len(c.recipients) if c.recipients else 0
+            print(f"  {Colors.BOLD}{c.id[:8]}{Colors.RESET} {c.name}")
+            print(f"    Status: {color}{c.status.value}{Colors.RESET}  |  Recipients: {recipients_count}")
+            print(f"    Subject: {c.subject[:50]}{'...' if len(c.subject) > 50 else ''}")
+            print()
+
+        info(f"Total: {len(campaigns)} campaigns")
+        return 0
+
+    elif args.action == 'create':
+        if not args.name or not args.subject:
+            error("--name and --subject are required for create")
+            return 1
+
+        header("Create Campaign")
+
+        # Parse recipients from comma-separated string
+        recipients = []
+        if args.recipients:
+            recipients = [e.strip() for e in args.recipients.split(',')]
+
+        html_content = args.html or f"<p>{args.text or 'Campaign content here'}</p>"
+
+        campaign = manager.create(
+            name=args.name,
+            subject=args.subject,
+            html_content=html_content,
+            text_content=args.text,
+            recipients=recipients
+        )
+
+        success(f"Campaign created!")
+        key_value("ID", campaign.id)
+        key_value("Name", campaign.name)
+        key_value("Status", campaign.status.value)
+        key_value("Recipients", str(len(recipients)))
+        return 0
+
+    elif args.action == 'show':
+        if not args.campaign_id:
+            error("Campaign ID required")
+            return 1
+
+        campaign = manager.get(args.campaign_id)
+        if not campaign:
+            error(f"Campaign not found: {args.campaign_id}")
+            return 1
+
+        header(f"Campaign: {campaign.name}")
+
+        status_colors = {
+            'draft': Colors.DIM,
+            'scheduled': Colors.BLUE,
+            'running': Colors.CYAN,
+            'paused': Colors.YELLOW,
+            'completed': Colors.GREEN,
+            'cancelled': Colors.RED
+        }
+        color = status_colors.get(campaign.status.value, Colors.WHITE)
+
+        print()
+        key_value("ID", campaign.id, 1)
+        key_value("Status", f"{color}{campaign.status.value}{Colors.RESET}", 1)
+        key_value("Subject", campaign.subject, 1)
+        key_value("Recipients", str(len(campaign.recipients) if campaign.recipients else 0), 1)
+
+        if campaign.variants:
+            print(f"\n  {Colors.BOLD}A/B Variants{Colors.RESET}")
+            for v in campaign.variants:
+                print(f"    - {v.name}: {v.type.value}")
+
+        print(f"\n  {Colors.BOLD}Metrics{Colors.RESET}")
+        key_value("Sent", str(campaign.metrics_sent), 2)
+        key_value("Delivered", str(campaign.metrics_delivered), 2)
+        key_value("Opened", str(campaign.metrics_opened), 2)
+        key_value("Clicked", str(campaign.metrics_clicked), 2)
+
+        print()
+        return 0
+
+    elif args.action == 'start':
+        if not args.campaign_id:
+            error("Campaign ID required")
+            return 1
+
+        header("Starting Campaign")
+        info(f"Campaign: {args.campaign_id}")
+
+        try:
+            campaign = manager.start(args.campaign_id)
+            success(f"Campaign started!")
+            key_value("Status", campaign.status.value)
+            key_value("Started At", campaign.started_at)
+            return 0
+        except Exception as e:
+            error(f"Failed to start: {e}")
+            return 1
+
+    elif args.action == 'pause':
+        if not args.campaign_id:
+            error("Campaign ID required")
+            return 1
+
+        try:
+            campaign = manager.pause(args.campaign_id)
+            success(f"Campaign paused")
+            return 0
+        except Exception as e:
+            error(f"Failed to pause: {e}")
+            return 1
+
+    elif args.action == 'resume':
+        if not args.campaign_id:
+            error("Campaign ID required")
+            return 1
+
+        try:
+            campaign = manager.resume(args.campaign_id)
+            success(f"Campaign resumed")
+            return 0
+        except Exception as e:
+            error(f"Failed to resume: {e}")
+            return 1
+
+    elif args.action == 'delete':
+        if not args.campaign_id:
+            error("Campaign ID required")
+            return 1
+
+        try:
+            manager.delete(args.campaign_id)
+            success(f"Campaign deleted")
+            return 0
+        except Exception as e:
+            error(f"Failed to delete: {e}")
+            return 1
+
+    elif args.action == 'add-recipient':
+        if not args.campaign_id or not args.email:
+            error("Campaign ID and --email are required")
+            return 1
+
+        try:
+            campaign = manager.get(args.campaign_id)
+            if not campaign:
+                error(f"Campaign not found: {args.campaign_id}")
+                return 1
+
+            if campaign.recipients is None:
+                campaign.recipients = []
+            campaign.recipients.append(args.email)
+            manager._save(campaign)
+
+            success(f"Added recipient: {args.email}")
+            return 0
+        except Exception as e:
+            error(f"Failed to add recipient: {e}")
+            return 1
+
+    elif args.action == 'add-variant':
+        if not args.campaign_id or not args.variant_name or not args.variant_type or not args.variant_value:
+            error("Campaign ID, --variant-name, --variant-type, and --variant-value are required")
+            return 1
+
+        try:
+            variant_type = VariantType(args.variant_type)
+        except ValueError:
+            error(f"Invalid variant type. Use: subject, content, sender, send_time")
+            return 1
+
+        try:
+            variant = manager.add_variant(
+                args.campaign_id,
+                name=args.variant_name,
+                variant_type=variant_type,
+                value=args.variant_value
+            )
+            success(f"Added variant: {args.variant_name}")
+            key_value("Type", variant.type.value)
+            return 0
+        except Exception as e:
+            error(f"Failed to add variant: {e}")
+            return 1
+
+    else:
+        error(f"Unknown action: {args.action}")
+        return 1
+
+
+# =============================================================================
 # Main Entry Point
 # =============================================================================
 
@@ -926,6 +1153,23 @@ def main():
     p.add_argument('--limit', '-l', type=int, default=50, help='Max entries to show')
     p.add_argument('--stats', action='store_true', help='Show stats summary')
 
+    # campaign (v2.3.0)
+    p = subparsers.add_parser('campaign', help='Manage campaigns')
+    p.add_argument('action', choices=['list', 'create', 'show', 'start', 'pause', 'resume', 'delete', 'add-recipient', 'add-variant'],
+                   help='Campaign action')
+    p.add_argument('campaign_id', nargs='?', help='Campaign ID (for show/start/pause/resume/delete)')
+    p.add_argument('--name', '-n', help='Campaign name (for create)')
+    p.add_argument('--subject', '-s', help='Email subject (for create)')
+    p.add_argument('--html', help='HTML content (for create)')
+    p.add_argument('--text', help='Plain text content (for create)')
+    p.add_argument('--recipients', '-r', help='Comma-separated recipient emails (for create)')
+    p.add_argument('--status', help='Filter by status (for list)')
+    p.add_argument('--limit', '-l', type=int, help='Max items to show (for list)')
+    p.add_argument('--email', '-e', help='Email address (for add-recipient)')
+    p.add_argument('--variant-name', help='Variant name (for add-variant)')
+    p.add_argument('--variant-type', choices=['subject', 'content', 'sender', 'send_time'], help='Variant type')
+    p.add_argument('--variant-value', help='Variant value')
+
     args = parser.parse_args()
 
     # Handle flags
@@ -961,6 +1205,7 @@ def main():
         'health': cmd_health,
         'scheduler': cmd_scheduler,
         'audit': cmd_audit,
+        'campaign': cmd_campaign,
     }
 
     handler = handlers.get(args.command)

@@ -175,14 +175,54 @@ class Worker:
                 logger.error(f"Worker loop error: {e}")
                 time.sleep(self.poll_interval)
 
+    def _check_suppression(self, emails: list) -> list:
+        """Check if any emails are in suppression list, return non-suppressed ones"""
+        try:
+            from .database import get_database
+            db = get_database()
+
+            with db.connection() as conn:
+                # Check if suppression table exists
+                cursor = conn.execute("""
+                    SELECT name FROM sqlite_master
+                    WHERE type='table' AND name='email_suppressions'
+                """)
+                if not cursor.fetchone():
+                    return emails  # Table doesn't exist, allow all
+
+                # Filter out suppressed emails
+                non_suppressed = []
+                for email in emails:
+                    cursor = conn.execute(
+                        "SELECT email FROM email_suppressions WHERE email = ?",
+                        (email.lower(),)
+                    )
+                    if not cursor.fetchone():
+                        non_suppressed.append(email)
+                    else:
+                        logger.info(f"Skipping suppressed email: {email}")
+
+                return non_suppressed
+        except Exception as e:
+            logger.warning(f"Suppression check failed: {e}, allowing all")
+            return emails
+
     def _process_job(self, job: EmailJob):
         """Process single job"""
         logger.info(f"Processing job {job.id[:8]} -> {job.to}")
 
         try:
-            # Send email
+            # Check suppression list
+            recipients = self._check_suppression(job.to)
+            if not recipients:
+                # All recipients suppressed
+                logger.info(f"Job {job.id[:8]} - all recipients suppressed, skipping")
+                self.queue.complete(job, result={'success': True, 'message': 'All recipients suppressed'})
+                return
+
+            # Send email (with filtered recipients)
             result = self.mailer.send(
-                to=job.to,
+                to=recipients,
                 subject=job.subject,
                 html=job.html,
                 text=job.text,

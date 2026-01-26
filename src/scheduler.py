@@ -247,7 +247,14 @@ class Scheduler:
 
             for campaign in campaigns:
                 if campaign.scheduled_at:
-                    scheduled_time = datetime.fromisoformat(campaign.scheduled_at.replace('Z', '+00:00').replace('+00:00', ''))
+                    # Parse ISO format datetime (handles both 'Z' and '+00:00' formats)
+                    scheduled_str = campaign.scheduled_at.replace('Z', '+00:00')
+                    # Remove timezone for naive comparison with utcnow()
+                    if '+' in scheduled_str:
+                        scheduled_str = scheduled_str.split('+')[0]
+                    elif scheduled_str.endswith('-00:00'):
+                        scheduled_str = scheduled_str[:-6]
+                    scheduled_time = datetime.fromisoformat(scheduled_str)
                     if scheduled_time <= now:
                         logger.info(f"Auto-starting scheduled campaign: {campaign.id}")
                         try:
@@ -312,7 +319,7 @@ class Scheduler:
             db = get_database()
 
             # Find hard bounces that need processing
-            with db._get_connection() as conn:
+            with db.connection() as conn:
                 # Check if suppression table exists
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS email_suppressions (
@@ -371,7 +378,7 @@ class Scheduler:
             queue = get_queue()
 
             # Find jobs stuck in 'processing' for too long (>5 minutes)
-            with queue.db._get_connection() as conn:
+            with queue.db.connection() as conn:
                 stale_time = (datetime.utcnow() - timedelta(minutes=5)).isoformat()
 
                 rows = conn.execute("""

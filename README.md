@@ -1,4 +1,4 @@
-# BOB Mailer v2.2.0 Ultimate Stable
+# BOB Mailer v2.3.0 Beta
 
 > **Break Ordinary Boundaries**
 >
@@ -38,6 +38,13 @@
 - **Campaign Auto-Complete** - Detects and marks completed campaigns
 - **Audit Logging** - Comprehensive trail of all operations
 - **Input Sanitization** - Security at all entry points
+
+### v2.3.0 Beta Features
+
+- **Fixed Scheduler Bugs** - Datetime parsing and database connection issues resolved
+- **Fixed Health Monitor** - Database and rate limiter checks now work correctly
+- **Bounce Suppression Integration** - Worker now checks suppression list before sending
+- **Full Campaign CLI** - Complete CLI for campaign management (list, create, show, start, pause, resume, delete, add-recipient, add-variant)
 
 ---
 
@@ -336,5 +343,5 @@ MIT License - See LICENSE file for details
 
 **जय श्रीकृष्ण!**
 
-*Version: 2.2.0 Ultimate Stable*
+*Version: 2.3.0 Beta*
 *Last Updated: 26 January 2026*
