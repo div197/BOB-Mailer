@@ -2,53 +2,187 @@
 BOB Mailer - CLI
 Break Ordinary Boundaries
 
-Command-line interface for BOB Mailer
+Beautiful command-line interface with colors and progress
 """
 
 import argparse
-import json
 import sys
+import time
 import logging
 from datetime import datetime
+from typing import Optional
 
 from .config import settings
-from .sender import ZeptoMailer
-from .queue import get_queue, JobPriority
-from .worker import Worker
-from .database import get_database, JobStatus
 
 
-def setup_logging(verbose: bool = False):
-    """Configure logging"""
-    level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(
-        level=level,
-        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-    )
+# =============================================================================
+# ANSI Color Codes
+# =============================================================================
 
+class Colors:
+    """ANSI color codes for terminal output"""
+    # Reset
+    RESET = '\033[0m'
+
+    # Regular colors
+    BLACK = '\033[30m'
+    RED = '\033[31m'
+    GREEN = '\033[32m'
+    YELLOW = '\033[33m'
+    BLUE = '\033[34m'
+    MAGENTA = '\033[35m'
+    CYAN = '\033[36m'
+    WHITE = '\033[37m'
+
+    # Bold
+    BOLD = '\033[1m'
+    BOLD_RED = '\033[1;31m'
+    BOLD_GREEN = '\033[1;32m'
+    BOLD_YELLOW = '\033[1;33m'
+    BOLD_BLUE = '\033[1;34m'
+    BOLD_MAGENTA = '\033[1;35m'
+    BOLD_CYAN = '\033[1;36m'
+    BOLD_WHITE = '\033[1;37m'
+
+    # Background
+    BG_RED = '\033[41m'
+    BG_GREEN = '\033[42m'
+    BG_YELLOW = '\033[43m'
+    BG_BLUE = '\033[44m'
+
+    # Dim
+    DIM = '\033[2m'
+
+    @classmethod
+    def disable(cls):
+        """Disable colors (for non-TTY output)"""
+        for attr in dir(cls):
+            if not attr.startswith('_') and attr.isupper():
+                setattr(cls, attr, '')
+
+
+# Disable colors if not a TTY
+if not sys.stdout.isatty():
+    Colors.disable()
+
+
+# =============================================================================
+# Console Output Helpers
+# =============================================================================
 
 def print_banner():
-    """Print BOB Mailer banner"""
-    print("""
-╔══════════════════════════════════════════════════════════════╗
-║                                                              ║
-║     ██████╗  ██████╗ ██████╗     ███╗   ███╗ █████╗ ██╗██╗   ║
-║     ██╔══██╗██╔═══██╗██╔══██╗    ████╗ ████║██╔══██╗██║██║   ║
-║     ██████╔╝██║   ██║██████╔╝    ██╔████╔██║███████║██║██║   ║
-║     ██╔══██╗██║   ██║██╔══██╗    ██║╚██╔╝██║██╔══██║██║██║   ║
-║     ██████╔╝╚██████╔╝██████╔╝    ██║ ╚═╝ ██║██║  ██║██║███████╗
-║     ╚═════╝  ╚═════╝ ╚═════╝     ╚═╝     ╚═╝╚═╝  ╚═╝╚═╝╚══════╝
-║                                                              ║
-║               Break Ordinary Boundaries                      ║
-║                                                              ║
-╚══════════════════════════════════════════════════════════════╝
-    """)
+    """Print beautiful BOB Mailer banner"""
+    banner = f"""
+{Colors.BOLD_CYAN}╔══════════════════════════════════════════════════════════════════╗
+║                                                                  ║
+║   {Colors.BOLD_MAGENTA}██████╗  ██████╗ ██████╗ {Colors.BOLD_WHITE}    ███╗   ███╗ █████╗ ██╗██╗{Colors.BOLD_CYAN}      ║
+║   {Colors.BOLD_MAGENTA}██╔══██╗██╔═══██╗██╔══██╗{Colors.BOLD_WHITE}    ████╗ ████║██╔══██╗██║██║{Colors.BOLD_CYAN}      ║
+║   {Colors.BOLD_MAGENTA}██████╔╝██║   ██║██████╔╝{Colors.BOLD_WHITE}    ██╔████╔██║███████║██║██║{Colors.BOLD_CYAN}      ║
+║   {Colors.BOLD_MAGENTA}██╔══██╗██║   ██║██╔══██╗{Colors.BOLD_WHITE}    ██║╚██╔╝██║██╔══██║██║██║{Colors.BOLD_CYAN}      ║
+║   {Colors.BOLD_MAGENTA}██████╔╝╚██████╔╝██████╔╝{Colors.BOLD_WHITE}    ██║ ╚═╝ ██║██║  ██║██║███████╗{Colors.BOLD_CYAN}  ║
+║   {Colors.BOLD_MAGENTA}╚═════╝  ╚═════╝ ╚═════╝ {Colors.BOLD_WHITE}    ╚═╝     ╚═╝╚═╝  ╚═╝╚═╝╚══════╝{Colors.BOLD_CYAN}  ║
+║                                                                  ║
+║              {Colors.BOLD_YELLOW}★ Break Ordinary Boundaries ★{Colors.BOLD_CYAN}                    ║
+║                                                                  ║
+║   {Colors.DIM}Enterprise Email System v2.0{Colors.BOLD_CYAN}                                ║
+║   {Colors.DIM}Dedicated to: Surendra Singh Chouhan{Colors.BOLD_CYAN}                        ║
+║                                                                  ║
+╚══════════════════════════════════════════════════════════════════╝{Colors.RESET}
+"""
+    print(banner)
 
+
+def success(msg: str):
+    """Print success message"""
+    print(f"{Colors.BOLD_GREEN}✓{Colors.RESET} {msg}")
+
+
+def error(msg: str):
+    """Print error message"""
+    print(f"{Colors.BOLD_RED}✗{Colors.RESET} {msg}")
+
+
+def warning(msg: str):
+    """Print warning message"""
+    print(f"{Colors.BOLD_YELLOW}⚠{Colors.RESET} {msg}")
+
+
+def info(msg: str):
+    """Print info message"""
+    print(f"{Colors.BOLD_BLUE}ℹ{Colors.RESET} {msg}")
+
+
+def header(msg: str):
+    """Print section header"""
+    print(f"\n{Colors.BOLD_CYAN}━━━ {msg} ━━━{Colors.RESET}")
+
+
+def key_value(key: str, value: str, indent: int = 0):
+    """Print key-value pair"""
+    spaces = "  " * indent
+    print(f"{spaces}{Colors.DIM}{key}:{Colors.RESET} {Colors.WHITE}{value}{Colors.RESET}")
+
+
+def table_row(cols: list, widths: list):
+    """Print table row"""
+    row = ""
+    for col, width in zip(cols, widths):
+        row += f"{str(col):<{width}} "
+    print(row)
+
+
+def progress_bar(current: int, total: int, width: int = 40, prefix: str = ""):
+    """Print progress bar"""
+    if total == 0:
+        pct = 0
+    else:
+        pct = current / total
+    filled = int(width * pct)
+    bar = "█" * filled + "░" * (width - filled)
+    print(f"\r{prefix} {Colors.CYAN}{bar}{Colors.RESET} {Colors.BOLD}{pct*100:.1f}%{Colors.RESET}", end="", flush=True)
+
+
+def spinner(msg: str, duration: float = 0.5):
+    """Show spinner animation"""
+    chars = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    start = time.time()
+    i = 0
+    while time.time() - start < duration:
+        print(f"\r{Colors.CYAN}{chars[i % len(chars)]}{Colors.RESET} {msg}", end="", flush=True)
+        time.sleep(0.1)
+        i += 1
+    print(f"\r{Colors.BOLD_GREEN}✓{Colors.RESET} {msg}")
+
+
+# =============================================================================
+# Command Handlers
+# =============================================================================
 
 def cmd_send(args):
-    """Send a single email"""
+    """Send a single email immediately"""
+    from .sender import ZeptoMailer
+    from .validators import validate_email
+
+    header("Sending Email")
+
     try:
+        # Validate recipient
+        result = validate_email(args.to, strict=False)
+        if not result.valid:
+            error(f"Invalid email: {args.to}")
+            return 1
+        if result.warnings:
+            for w in result.warnings:
+                warning(w)
+
+        info(f"Recipient: {Colors.BOLD}{args.to}{Colors.RESET}")
+        info(f"Subject: {Colors.BOLD}{args.subject}{Colors.RESET}")
+
+        spinner("Connecting to ZeptoMail API", 0.3)
+
         mailer = ZeptoMailer()
+
+        spinner("Sending email", 0.2)
 
         result = mailer.send(
             to=args.to,
@@ -61,33 +195,42 @@ def cmd_send(args):
             track_opens=not args.no_tracking
         )
 
+        print()
         if result['success']:
-            print(f"Email sent successfully!")
-            print(f"Request ID: {result.get('request_id', 'N/A')}")
+            success(f"Email sent successfully!")
+            key_value("Request ID", result.get('request_id', 'N/A'))
+            key_value("Status Code", str(result['status_code']))
             return 0
         else:
-            print(f"Failed to send email: {result['message']}")
+            error(f"Failed to send: {result['message']}")
             return 1
 
     except Exception as e:
-        print(f"Error: {e}")
+        error(f"Error: {e}")
         return 1
 
 
 def cmd_enqueue(args):
     """Add email to queue"""
+    from .queue import get_queue, JobPriority
+
+    header("Adding to Queue")
+
     try:
         queue = get_queue()
 
-        # Determine priority
         priority_map = {
-            'critical': JobPriority.CRITICAL.value,
-            'high': JobPriority.HIGH.value,
-            'normal': JobPriority.NORMAL.value,
-            'low': JobPriority.LOW.value,
-            'bulk': JobPriority.BULK.value
+            'critical': (JobPriority.CRITICAL.value, Colors.BOLD_RED),
+            'high': (JobPriority.HIGH.value, Colors.BOLD_YELLOW),
+            'normal': (JobPriority.NORMAL.value, Colors.WHITE),
+            'low': (JobPriority.LOW.value, Colors.DIM),
+            'bulk': (JobPriority.BULK.value, Colors.DIM)
         }
-        priority = priority_map.get(args.priority, JobPriority.NORMAL.value)
+        priority, color = priority_map.get(args.priority, (JobPriority.NORMAL.value, Colors.WHITE))
+
+        info(f"Recipient: {Colors.BOLD}{args.to}{Colors.RESET}")
+        info(f"Subject: {Colors.BOLD}{args.subject}{Colors.RESET}")
+        info(f"Priority: {color}{args.priority.upper()}{Colors.RESET}")
 
         job = queue.enqueue(
             to=args.to,
@@ -97,291 +240,547 @@ def cmd_enqueue(args):
             priority=priority
         )
 
-        print(f"Email queued successfully!")
-        print(f"Job ID: {job.id}")
-        print(f"Priority: {args.priority}")
+        print()
+        success(f"Email queued successfully!")
+        key_value("Job ID", job.id)
+        key_value("Status", "pending")
+
         return 0
 
     except Exception as e:
-        print(f"Error: {e}")
+        error(f"Error: {e}")
         return 1
 
 
 def cmd_worker(args):
-    """Start the worker"""
-    setup_logging(args.verbose)
+    """Start the worker daemon"""
+    from .worker import Worker
 
+    setup_logging(args.verbose)
     print_banner()
-    print(f"Starting worker...")
-    print(f"Poll interval: {args.interval}s")
-    print(f"Max jobs per cycle: {args.max_jobs}")
+
+    header("Starting Worker")
+
+    info(f"Poll Interval: {Colors.BOLD}{args.interval}s{Colors.RESET}")
+    info(f"Max Jobs/Cycle: {Colors.BOLD}{args.max_jobs}{Colors.RESET}")
+    print()
+
+    print(f"{Colors.DIM}Press Ctrl+C to stop{Colors.RESET}")
     print()
 
     worker = Worker(
         poll_interval=args.interval,
         max_jobs_per_cycle=args.max_jobs
     )
+
+    # Add callbacks for visual feedback
+    def on_complete(job, result):
+        success(f"Job {job.id[:8]} completed")
+
+    def on_error(job, err):
+        error(f"Job {job.id[:8]} failed: {err}")
+
+    worker.on_complete(on_complete)
+    worker.on_error(on_error)
+
     worker.start()
     return 0
 
 
 def cmd_stats(args):
-    """Show queue statistics"""
+    """Show queue and analytics statistics"""
+    from .queue import get_queue
+    from .analytics import get_analytics
+
+    header("BOB Mailer Statistics")
+
     queue = get_queue()
     stats = queue.stats()
 
-    print("\nQueue Statistics")
-    print("=" * 40)
-    print(f"Total Jobs:     {stats.get('total_jobs', 0)}")
-    print()
-    print("By Status:")
-    for status, count in stats.get('by_status', {}).items():
-        print(f"  {status:12} {count}")
-    print()
-    print(f"Today Created:  {stats.get('today_created', 0)}")
-    print(f"Last Hour Done: {stats.get('last_hour_completed', 0)}")
+    # Queue stats
+    print(f"\n{Colors.BOLD}Queue Status{Colors.RESET}")
+    print(f"{'─' * 40}")
 
+    total = stats.get('total_jobs', 0)
+    by_status = stats.get('by_status', {})
+
+    key_value("Total Jobs", str(total), 1)
+    print()
+
+    # Status breakdown with colored bars
+    status_colors = {
+        'pending': Colors.YELLOW,
+        'processing': Colors.CYAN,
+        'completed': Colors.GREEN,
+        'failed': Colors.RED,
+        'cancelled': Colors.DIM,
+        'scheduled': Colors.BLUE
+    }
+
+    max_count = max(by_status.values()) if by_status else 1
+    for status, count in by_status.items():
+        color = status_colors.get(status, Colors.WHITE)
+        bar_len = int((count / max_count) * 20) if max_count > 0 else 0
+        bar = "█" * bar_len + "░" * (20 - bar_len)
+        print(f"  {status:<12} {color}{bar}{Colors.RESET} {count}")
+
+    # Analytics summary
+    try:
+        analytics = get_analytics()
+        metrics = analytics.get_metrics(days=7)
+
+        print(f"\n{Colors.BOLD}Last 7 Days Performance{Colors.RESET}")
+        print(f"{'─' * 40}")
+
+        key_value("Emails Sent", str(metrics.total_sent), 1)
+        key_value("Delivered", f"{metrics.total_delivered} ({Colors.GREEN}{metrics.delivery_rate:.1f}%{Colors.RESET})", 1)
+        key_value("Opened", f"{metrics.total_opened} ({Colors.CYAN}{metrics.open_rate:.1f}%{Colors.RESET})", 1)
+        key_value("Clicked", f"{metrics.total_clicked} ({Colors.BLUE}{metrics.click_rate:.1f}%{Colors.RESET})", 1)
+        if metrics.total_bounced > 0:
+            key_value("Bounced", f"{metrics.total_bounced} ({Colors.RED}{metrics.bounce_rate:.1f}%{Colors.RESET})", 1)
+
+    except Exception:
+        pass  # Analytics not available
+
+    print()
     return 0
 
 
 def cmd_status(args):
     """Check job status"""
+    from .queue import get_queue
+
     queue = get_queue()
     job = queue.get_job(args.job_id)
 
     if not job:
-        print(f"Job not found: {args.job_id}")
+        error(f"Job not found: {args.job_id}")
         return 1
 
-    print(f"\nJob: {job.id}")
-    print("=" * 50)
-    print(f"Status:     {job.status}")
-    print(f"To:         {', '.join(job.to)}")
-    print(f"Subject:    {job.subject}")
-    print(f"Priority:   {job.priority}")
-    print(f"Retries:    {job.retries}/{job.max_retries}")
-    print(f"Created:    {job.created_at}")
-    if job.scheduled_at:
-        print(f"Scheduled:  {job.scheduled_at}")
-    if job.started_at:
-        print(f"Started:    {job.started_at}")
-    if job.completed_at:
-        print(f"Completed:  {job.completed_at}")
-    if job.request_id:
-        print(f"Request ID: {job.request_id}")
-    if job.error:
-        print(f"Error:      {job.error}")
+    header(f"Job {job.id[:8]}")
 
+    # Status with color
+    status_colors = {
+        'pending': (Colors.YELLOW, "⏳"),
+        'processing': (Colors.CYAN, "⚙"),
+        'completed': (Colors.GREEN, "✓"),
+        'failed': (Colors.RED, "✗"),
+        'cancelled': (Colors.DIM, "⊘"),
+        'scheduled': (Colors.BLUE, "📅")
+    }
+    color, icon = status_colors.get(job.status, (Colors.WHITE, "•"))
+
+    print(f"\n  Status: {color}{icon} {job.status.upper()}{Colors.RESET}")
+    print()
+
+    key_value("Recipients", ', '.join(job.to), 1)
+    key_value("Subject", job.subject, 1)
+    key_value("Priority", str(job.priority), 1)
+    key_value("Retries", f"{job.retries}/{job.max_retries}", 1)
+
+    print()
+    key_value("Created", job.created_at, 1)
+    if job.scheduled_at:
+        key_value("Scheduled", job.scheduled_at, 1)
+    if job.started_at:
+        key_value("Started", job.started_at, 1)
+    if job.completed_at:
+        key_value("Completed", job.completed_at, 1)
+
+    if job.request_id:
+        print()
+        key_value("Request ID", job.request_id, 1)
+
+    if job.error:
+        print()
+        print(f"  {Colors.RED}Error: {job.error}{Colors.RESET}")
+
+    print()
     return 0
 
 
 def cmd_list(args):
     """List jobs"""
+    from .queue import get_queue
+
     queue = get_queue()
     jobs = queue.get_jobs(status=args.status, limit=args.limit)
 
+    if args.status:
+        header(f"Jobs ({args.status})")
+    else:
+        header("All Jobs")
+
     if not jobs:
-        print("No jobs found.")
+        info("No jobs found.")
         return 0
 
-    print(f"\n{'ID':<10} {'Status':<12} {'To':<30} {'Subject':<30}")
-    print("=" * 85)
+    # Table header
+    print()
+    print(f"  {Colors.BOLD}{'ID':<10} {'STATUS':<12} {'PRIORITY':<10} {'TO':<25} {'SUBJECT':<25}{Colors.RESET}")
+    print(f"  {'─' * 85}")
+
+    # Status colors
+    status_colors = {
+        'pending': Colors.YELLOW,
+        'processing': Colors.CYAN,
+        'completed': Colors.GREEN,
+        'failed': Colors.RED,
+        'cancelled': Colors.DIM,
+        'scheduled': Colors.BLUE
+    }
 
     for job in jobs:
-        to_str = ', '.join(job.to)[:28] + '..' if len(', '.join(job.to)) > 30 else ', '.join(job.to)
-        subject = job.subject[:28] + '..' if len(job.subject) > 30 else job.subject
-        print(f"{job.id[:8]:<10} {job.status:<12} {to_str:<30} {subject:<30}")
+        color = status_colors.get(job.status, Colors.WHITE)
+        to_str = ', '.join(job.to)
+        if len(to_str) > 23:
+            to_str = to_str[:21] + '..'
+        subject = job.subject[:23] + '..' if len(job.subject) > 25 else job.subject
 
-    print(f"\nTotal: {len(jobs)} jobs")
+        print(f"  {job.id[:8]:<10} {color}{job.status:<12}{Colors.RESET} {job.priority:<10} {to_str:<25} {subject:<25}")
+
+    print()
+    info(f"Total: {len(jobs)} jobs")
     return 0
 
 
 def cmd_cancel(args):
     """Cancel a job"""
+    from .queue import get_queue
+
     queue = get_queue()
 
     if queue.cancel(args.job_id):
-        print(f"Job {args.job_id} cancelled.")
+        success(f"Job {args.job_id[:8]} cancelled")
         return 0
     else:
-        print(f"Could not cancel job {args.job_id} (not found or already processed)")
+        error(f"Could not cancel (not found or already processed)")
         return 1
 
 
 def cmd_cleanup(args):
     """Cleanup old jobs"""
+    from .queue import get_queue
+
+    header("Cleanup")
+
+    info(f"Deleting jobs older than {args.days} days...")
+
     queue = get_queue()
     count = queue.cleanup(days=args.days)
-    print(f"Deleted {count} old jobs.")
+
+    success(f"Deleted {count} old jobs")
     return 0
 
 
 def cmd_test(args):
     """Send test email"""
+    from .sender import ZeptoMailer
+
+    print_banner()
+    header("Test Email")
+
     try:
         mailer = ZeptoMailer()
 
-        print(f"Configuration:")
-        print(f"  API URL: {mailer.api_url}")
-        print(f"  From: {mailer.from_name} <{mailer.from_email}>")
+        key_value("API URL", mailer.api_url, 1)
+        key_value("From", f"{mailer.from_name} <{mailer.from_email}>", 1)
+        key_value("To", args.to, 1)
+
         print()
-        print(f"Sending test email to {args.to}...")
+        spinner("Sending test email", 0.5)
 
         result = mailer.send(
             to=args.to,
-            subject="BOB Mailer Test - Break Ordinary Boundaries!",
-            html="""
-            <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
-                <h1 style="color: #1e40af;">BOB Mailer Test</h1>
-                <p>This is a test email from BOB Mailer - Break Ordinary Boundaries!</p>
-                <div style="background: #f3f4f6; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                    <p><strong>Timestamp:</strong> """ + datetime.utcnow().isoformat() + """</p>
+            subject=f"BOB Mailer Test - {datetime.utcnow().strftime('%Y-%m-%d %H:%M')}",
+            html=f"""
+            <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+                <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); padding: 30px; border-radius: 16px; text-align: center; color: white;">
+                    <h1 style="margin: 0; font-size: 28px;">BOB Mailer</h1>
+                    <p style="margin: 10px 0 0 0; opacity: 0.9;">Break Ordinary Boundaries</p>
                 </div>
-                <p style="color: #6b7280; font-size: 14px;">
-                    Dedicated to: Surendra Singh Chouhan<br>
-                    Philosophy: Nishkaam Karma Yoga
-                </p>
+
+                <div style="padding: 30px 0;">
+                    <h2 style="color: #1e40af; margin-bottom: 20px;">Test Email Successful!</h2>
+                    <p style="color: #374151; line-height: 1.6;">
+                        Your BOB Mailer system is configured correctly and working perfectly.
+                    </p>
+
+                    <div style="background: #f3f4f6; padding: 20px; border-radius: 12px; margin: 20px 0;">
+                        <p style="margin: 0; color: #6b7280;">
+                            <strong>Timestamp:</strong> {datetime.utcnow().isoformat()}<br>
+                            <strong>Version:</strong> 2.0.0
+                        </p>
+                    </div>
+                </div>
+
+                <div style="border-top: 1px solid #e5e7eb; padding-top: 20px; text-align: center;">
+                    <p style="color: #9ca3af; font-size: 14px; margin: 0;">
+                        Dedicated to: Surendra Singh Chouhan<br>
+                        Philosophy: Nishkaam Karma Yoga - Selfless Service
+                    </p>
+                </div>
             </div>
             """,
             track_clicks=True,
             track_opens=True,
-            client_reference="bob-cli-test"
+            client_reference="bob-test-cli"
         )
 
         print()
         if result['success']:
-            print(f"SUCCESS!")
-            print(f"Request ID: {result.get('request_id', 'N/A')}")
+            print(f"\n  {Colors.BG_GREEN}{Colors.WHITE} SUCCESS {Colors.RESET}\n")
+            key_value("Status Code", str(result['status_code']), 1)
+            key_value("Request ID", result.get('request_id', 'N/A'), 1)
+            key_value("Message", result.get('message', 'OK'), 1)
+            print()
+            info(f"Check {Colors.BOLD}{args.to}{Colors.RESET} for the test email!")
             return 0
         else:
-            print(f"FAILED: {result['message']}")
+            print(f"\n  {Colors.BG_RED}{Colors.WHITE} FAILED {Colors.RESET}\n")
+            key_value("Status Code", str(result['status_code']), 1)
+            key_value("Error", result['message'], 1)
             return 1
 
     except Exception as e:
-        print(f"Error: {e}")
+        error(f"Error: {e}")
         return 1
 
 
 def cmd_config(args):
     """Show configuration"""
-    print("\nBOB Mailer Configuration")
-    print("=" * 50)
-    print(f"App Name:        {settings.app_name}")
-    print(f"Environment:     {settings.app_env}")
-    print(f"Debug:           {settings.debug}")
-    print(f"Log Level:       {settings.log_level}")
-    print()
-    print("ZeptoMail:")
-    print(f"  API URL:       {settings.zepomail_api_url}")
-    print(f"  From Email:    {settings.zepomail_from_email}")
-    print(f"  From Name:     {settings.zepomail_from_name}")
-    print(f"  API Key Set:   {'Yes' if settings.zepomail_api_key else 'No'}")
-    print()
-    print("Tracking:")
-    print(f"  Click:         {settings.enable_click_tracking}")
-    print(f"  Open:          {settings.enable_open_tracking}")
-    print()
-    print("Queue:")
-    print(f"  Backend:       {settings.queue_backend}")
-    print(f"  Max Size:      {settings.max_queue_size}")
-    print()
-    print("Rate Limiting:")
-    print(f"  Enabled:       {settings.rate_limit_enabled}")
-    print(f"  Per Second:    {settings.rate_limit_per_second}")
-    print(f"  Per Minute:    {settings.rate_limit_per_minute}")
-    print(f"  Per Hour:      {settings.rate_limit_per_hour}")
+    header("Configuration")
 
+    print(f"\n{Colors.BOLD}Application{Colors.RESET}")
+    key_value("Name", settings.app_name, 1)
+    key_value("Environment", settings.app_env, 1)
+    key_value("Debug", str(settings.debug), 1)
+    key_value("Log Level", settings.log_level, 1)
+
+    print(f"\n{Colors.BOLD}ZeptoMail{Colors.RESET}")
+    key_value("API URL", settings.zepomail_api_url, 1)
+    key_value("From Email", settings.zepomail_from_email, 1)
+    key_value("From Name", settings.zepomail_from_name, 1)
+    api_status = f"{Colors.GREEN}Configured{Colors.RESET}" if settings.zepomail_api_key else f"{Colors.RED}Not Set{Colors.RESET}"
+    key_value("API Key", api_status, 1)
+
+    print(f"\n{Colors.BOLD}Tracking{Colors.RESET}")
+    key_value("Click Tracking", str(settings.enable_click_tracking), 1)
+    key_value("Open Tracking", str(settings.enable_open_tracking), 1)
+
+    print(f"\n{Colors.BOLD}Queue{Colors.RESET}")
+    key_value("Backend", settings.queue_backend, 1)
+    key_value("Max Size", str(settings.max_queue_size), 1)
+
+    print(f"\n{Colors.BOLD}Rate Limiting{Colors.RESET}")
+    key_value("Enabled", str(settings.rate_limit_enabled), 1)
+    key_value("Per Second", str(settings.rate_limit_per_second), 1)
+    key_value("Per Minute", str(settings.rate_limit_per_minute), 1)
+    key_value("Per Hour", str(settings.rate_limit_per_hour), 1)
+
+    print(f"\n{Colors.BOLD}Retries{Colors.RESET}")
+    key_value("Max Retries", str(settings.max_retries), 1)
+    key_value("Delay", f"{settings.retry_delay}s", 1)
+    key_value("Backoff", f"{settings.retry_backoff}x", 1)
+
+    print()
     return 0
 
 
+def cmd_analytics(args):
+    """Show analytics dashboard"""
+    from .analytics import get_analytics
+
+    print_banner()
+    header("Analytics Dashboard")
+
+    try:
+        analytics = get_analytics()
+        summary = analytics.get_summary()
+
+        # Today
+        today = summary['today']
+        print(f"\n{Colors.BOLD}Today{Colors.RESET}")
+        print(f"  Sent: {Colors.CYAN}{today['total_sent']}{Colors.RESET}  |  "
+              f"Delivered: {Colors.GREEN}{today['total_delivered']}{Colors.RESET}  |  "
+              f"Opened: {Colors.BLUE}{today['total_opened']}{Colors.RESET}  |  "
+              f"Clicked: {Colors.MAGENTA}{today['total_clicked']}{Colors.RESET}")
+
+        # Week
+        week = summary['this_week']
+        print(f"\n{Colors.BOLD}This Week{Colors.RESET}")
+        print(f"  Sent: {Colors.CYAN}{week['total_sent']}{Colors.RESET}  |  "
+              f"Delivery Rate: {Colors.GREEN}{week['delivery_rate']:.1f}%{Colors.RESET}  |  "
+              f"Open Rate: {Colors.BLUE}{week['open_rate']:.1f}%{Colors.RESET}  |  "
+              f"Click Rate: {Colors.MAGENTA}{week['click_rate']:.1f}%{Colors.RESET}")
+
+        # Daily trend
+        daily = summary.get('daily_trend', [])
+        if daily:
+            print(f"\n{Colors.BOLD}7-Day Trend{Colors.RESET}")
+            max_sent = max(d.get('sent', 0) for d in daily) or 1
+            for day in daily[-7:]:
+                date = day.get('date', '')[-5:]  # MM-DD
+                sent = day.get('sent', 0)
+                bar_len = int((sent / max_sent) * 30)
+                bar = "█" * bar_len
+                print(f"  {date} {Colors.CYAN}{bar}{Colors.RESET} {sent}")
+
+        print()
+        return 0
+
+    except Exception as e:
+        error(f"Analytics error: {e}")
+        return 1
+
+
+def cmd_version(args):
+    """Show version"""
+    from . import __version__, __codename__
+
+    print(f"\n{Colors.BOLD_CYAN}BOB Mailer{Colors.RESET} v{__version__}")
+    print(f"{Colors.DIM}Codename: {__codename__}{Colors.RESET}")
+    print(f"{Colors.DIM}Philosophy: Nishkaam Karma Yoga{Colors.RESET}")
+    print()
+    return 0
+
+
+# =============================================================================
+# Main Entry Point
+# =============================================================================
+
+def setup_logging(verbose: bool = False):
+    """Configure logging"""
+    level = logging.DEBUG if verbose else logging.WARNING
+    logging.basicConfig(
+        level=level,
+        format=f'{Colors.DIM}%(asctime)s{Colors.RESET} %(levelname)s %(message)s',
+        datefmt='%H:%M:%S'
+    )
+
+
 def main():
-    """Main CLI entrypoint"""
+    """Main CLI entry point"""
     parser = argparse.ArgumentParser(
-        description="BOB Mailer - Break Ordinary Boundaries",
-        formatter_class=argparse.RawDescriptionHelpFormatter
+        prog='bob',
+        description=f'{Colors.BOLD}BOB Mailer{Colors.RESET} - Break Ordinary Boundaries',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"""
+{Colors.DIM}Examples:{Colors.RESET}
+  bob test                           Send test email
+  bob send --to user@example.com --subject "Hi" --html "<p>Hello</p>"
+  bob enqueue --to user@example.com --subject "Hi" --priority high
+  bob worker                         Start background worker
+  bob stats                          Show statistics
+  bob analytics                      Show analytics dashboard
+
+{Colors.DIM}Documentation:{Colors.RESET}
+  https://github.com/MirchiBada/BOB-Mailer
+"""
     )
     parser.add_argument('-v', '--verbose', action='store_true', help='Verbose output')
+    parser.add_argument('--no-color', action='store_true', help='Disable colors')
+    parser.add_argument('--version', action='store_true', help='Show version')
 
-    subparsers = parser.add_subparsers(dest='command', help='Commands')
+    subparsers = parser.add_subparsers(dest='command', metavar='COMMAND')
 
-    # send command
-    send_parser = subparsers.add_parser('send', help='Send email immediately')
-    send_parser.add_argument('--to', required=True, help='Recipient email')
-    send_parser.add_argument('--subject', required=True, help='Email subject')
-    send_parser.add_argument('--html', help='HTML body')
-    send_parser.add_argument('--text', help='Plain text body')
-    send_parser.add_argument('--from-email', help='Override sender email')
-    send_parser.add_argument('--from-name', help='Override sender name')
-    send_parser.add_argument('--no-tracking', action='store_true', help='Disable tracking')
+    # send
+    p = subparsers.add_parser('send', help='Send email immediately')
+    p.add_argument('--to', '-t', required=True, help='Recipient email')
+    p.add_argument('--subject', '-s', required=True, help='Subject line')
+    p.add_argument('--html', help='HTML body')
+    p.add_argument('--text', help='Plain text body')
+    p.add_argument('--from-email', help='Override sender email')
+    p.add_argument('--from-name', help='Override sender name')
+    p.add_argument('--no-tracking', action='store_true', help='Disable tracking')
 
-    # enqueue command
-    enqueue_parser = subparsers.add_parser('enqueue', help='Add email to queue')
-    enqueue_parser.add_argument('--to', required=True, help='Recipient email')
-    enqueue_parser.add_argument('--subject', required=True, help='Email subject')
-    enqueue_parser.add_argument('--html', help='HTML body')
-    enqueue_parser.add_argument('--text', help='Plain text body')
-    enqueue_parser.add_argument('--priority', choices=['critical', 'high', 'normal', 'low', 'bulk'],
-                                 default='normal', help='Job priority')
+    # enqueue
+    p = subparsers.add_parser('enqueue', help='Add email to queue')
+    p.add_argument('--to', '-t', required=True, help='Recipient email')
+    p.add_argument('--subject', '-s', required=True, help='Subject line')
+    p.add_argument('--html', help='HTML body')
+    p.add_argument('--text', help='Plain text body')
+    p.add_argument('--priority', '-p', choices=['critical', 'high', 'normal', 'low', 'bulk'],
+                   default='normal', help='Job priority')
 
-    # worker command
-    worker_parser = subparsers.add_parser('worker', help='Start queue worker')
-    worker_parser.add_argument('--interval', type=float, default=1.0, help='Poll interval (seconds)')
-    worker_parser.add_argument('--max-jobs', type=int, default=10, help='Max jobs per cycle')
+    # worker
+    p = subparsers.add_parser('worker', help='Start queue worker')
+    p.add_argument('--interval', '-i', type=float, default=1.0, help='Poll interval (seconds)')
+    p.add_argument('--max-jobs', '-m', type=int, default=10, help='Max jobs per cycle')
 
-    # stats command
+    # stats
     subparsers.add_parser('stats', help='Show queue statistics')
 
-    # status command
-    status_parser = subparsers.add_parser('status', help='Check job status')
-    status_parser.add_argument('job_id', help='Job ID')
+    # analytics
+    subparsers.add_parser('analytics', help='Show analytics dashboard')
 
-    # list command
-    list_parser = subparsers.add_parser('list', help='List jobs')
-    list_parser.add_argument('--status', help='Filter by status')
-    list_parser.add_argument('--limit', type=int, default=20, help='Max jobs to show')
+    # status
+    p = subparsers.add_parser('status', help='Check job status')
+    p.add_argument('job_id', help='Job ID')
 
-    # cancel command
-    cancel_parser = subparsers.add_parser('cancel', help='Cancel a job')
-    cancel_parser.add_argument('job_id', help='Job ID')
+    # list
+    p = subparsers.add_parser('list', help='List jobs')
+    p.add_argument('--status', help='Filter by status')
+    p.add_argument('--limit', '-l', type=int, default=20, help='Max jobs to show')
 
-    # cleanup command
-    cleanup_parser = subparsers.add_parser('cleanup', help='Delete old jobs')
-    cleanup_parser.add_argument('--days', type=int, default=30, help='Delete jobs older than N days')
+    # cancel
+    p = subparsers.add_parser('cancel', help='Cancel a job')
+    p.add_argument('job_id', help='Job ID')
 
-    # test command
-    test_parser = subparsers.add_parser('test', help='Send test email')
-    test_parser.add_argument('--to', default='recipient@example.com', help='Test recipient')
+    # cleanup
+    p = subparsers.add_parser('cleanup', help='Delete old jobs')
+    p.add_argument('--days', '-d', type=int, default=30, help='Delete jobs older than N days')
 
-    # config command
+    # test
+    p = subparsers.add_parser('test', help='Send test email')
+    p.add_argument('--to', '-t', default='recipient@example.com', help='Test recipient')
+
+    # config
     subparsers.add_parser('config', help='Show configuration')
+
+    # version
+    subparsers.add_parser('version', help='Show version')
 
     args = parser.parse_args()
 
+    # Handle flags
+    if args.no_color:
+        Colors.disable()
+
     if args.verbose:
         setup_logging(True)
+
+    if args.version:
+        return cmd_version(args)
 
     if args.command is None:
         print_banner()
         parser.print_help()
         return 0
 
-    # Route to command handler
-    commands = {
+    # Route to handler
+    handlers = {
         'send': cmd_send,
         'enqueue': cmd_enqueue,
         'worker': cmd_worker,
         'stats': cmd_stats,
+        'analytics': cmd_analytics,
         'status': cmd_status,
         'list': cmd_list,
         'cancel': cmd_cancel,
         'cleanup': cmd_cleanup,
         'test': cmd_test,
         'config': cmd_config,
+        'version': cmd_version,
     }
 
-    handler = commands.get(args.command)
+    handler = handlers.get(args.command)
     if handler:
-        return handler(args)
+        try:
+            return handler(args)
+        except KeyboardInterrupt:
+            print(f"\n{Colors.DIM}Interrupted{Colors.RESET}")
+            return 130
     else:
         parser.print_help()
         return 1
