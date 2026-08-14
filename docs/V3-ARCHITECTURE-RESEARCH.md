@@ -70,11 +70,11 @@ Primary runtime evidence:
 
 | Tool or project | Strength | v3 decision |
 |---|---|---|
-| [uv](https://github.com/astral-sh/uv) | Fast project/dependency manager, Python installer, universal lockfile, reproducible commands | Adopt for development, CI, lockfile, and Python 3.14 management. It is tooling, not a runtime dependency. |
+| [uv](https://github.com/astral-sh/uv) | Fast project/dependency manager, Python installer, universal lockfile, reproducible commands | Adopt for local development, release checks, lockfile, and Python 3.14 management. It is tooling, not a runtime dependency. |
 | [Ruff](https://github.com/astral-sh/ruff) | Fast linting and formatting in one tool | Adopt with a focused configuration; use it to expose unsafe imports, complexity, and stale code without mass-formatting the whole historical tree blindly. |
 | [pytest](https://github.com/pytest-dev/pytest) | Scales from focused tests to integration suites and supports existing unittest-style tests | Adopt as the canonical runner while keeping the legacy script as a compatibility smoke. |
 | [Hypothesis](https://github.com/HypothesisWorks/hypothesis) | Finds edge cases through property-based input generation and shrinking | Included in the dev extra; add property-based cases as the validation corpus grows. |
-| [pip-audit](https://github.com/pypa/pip-audit) | Audits dependency trees against packaging advisories and can emit machine-readable output | Add to CI and release checks. It complements, but does not replace, code review or secret scanning. |
+| [pip-audit](https://github.com/pypa/pip-audit) | Audits dependency trees against packaging advisories and can emit machine-readable output | Run as a local release check. It complements, but does not replace, code review or secret scanning. |
 
 ### Reference, not an immediate dependency
 
@@ -84,6 +84,27 @@ Primary runtime evidence:
 | [Temporal Python SDK](https://github.com/temporalio/sdk-python) | Durable, replayable long-running workflows and versioned workers | Excellent for multi-day orchestration, but a major control-plane commitment for a mailer whose immediate need is a correct delivery queue. Re-evaluate for scheduled multi-step journeys, not basic sends. |
 | [Prometheus client](https://github.com/prometheus/client_python) | Standard metrics exposition and instrumentation | Prefer the current dependency-light health surface first; add once metric names and cardinality are designed. |
 | [OpenTelemetry Python](https://github.com/open-telemetry/opentelemetry-python) | Cross-service traces, metrics, and context propagation | Add behind an optional observability extra after request IDs and audit events are stable. |
+
+### Dependency review — checked 2026-08-14
+
+The direct runtime and development pins were compared with the current PyPI
+package metadata for [python-dotenv](https://pypi.org/project/python-dotenv/),
+[Pydantic](https://pypi.org/project/pydantic/),
+[pydantic-settings](https://pypi.org/project/pydantic-settings/),
+[Requests](https://pypi.org/project/requests/),
+[urllib3](https://pypi.org/project/urllib3/),
+[Jinja2](https://pypi.org/project/Jinja2/),
+[Markdown](https://pypi.org/project/Markdown/),
+[structlog](https://pypi.org/project/structlog/),
+[pytest](https://pypi.org/project/pytest/),
+[Hypothesis](https://pypi.org/project/hypothesis/),
+[Ruff](https://pypi.org/project/ruff/), and
+[pip-audit](https://pypi.org/project/pip-audit/). Every direct pin already
+matches the current index version. `uv lock --dry-run --upgrade` reports no
+lockfile changes; the apparent `pydantic-core` outdated result is an indirect
+package constrained by the exact Pydantic pin, and its targeted dry-run also
+reports no changes. No dependency upgrade or new dependency is justified in
+this episode. `pip-audit` reports no known vulnerabilities.
 
 ## Competitive and adjacent systems
 
@@ -170,9 +191,10 @@ exit gate; a later phase must not hide a failed earlier gate.
 ### Phase 0 — release the proven foundation
 
 - Merge the reviewed v3.0 branch to `main` and keep the branch history intact.
-- Add required GitHub checks for tests, Ruff, compile, lock consistency, audit,
-  and secret scanning before calling `main` release-ready.
-- Tag the exact v3.0 commit only after the main-branch checks reproduce locally.
+- Keep GitHub Actions and `.github/workflows` intentionally absent. The
+  repository’s release proof is the local, reproducible gate suite: tests,
+  Ruff, compile, lock consistency, audit, and a manual secret review.
+- Tag the exact v3.0 commit only after the main-branch local gates reproduce.
 - Record live provider send, verified sender domain, DNS, public webhook, and
   deployment as separate amber operational gates.
 
@@ -279,6 +301,6 @@ not that claim.
 1. **Completed locally:** provider-safe state machine, signed webhooks, receipt deduplication, status transitions, and campaign consistency.
 2. **Completed locally:** API authentication, body limits, allowlisted CORS, safe error envelopes, and threaded local serving.
 3. **Completed locally:** request IDs, stable error codes, version endpoint, readiness semantics, and machine-readable responses.
-4. **Completed locally:** `pyproject.toml`, Python 3.14 declaration, uv lock workflow, Ruff, pytest, Hypothesis dev extra, and pip-audit check.
+4. **Completed locally:** `pyproject.toml`, Python 3.14 declaration, uv lock workflow, Ruff, pytest, Hypothesis dev extra, and local pip-audit check.
 5. **Pending:** add further provider adapters only after the ZeptoMail path is verified with fake transport tests; then consider Resend/Postmark/SES behind the same interface.
-6. **Pending operational gate:** publish the reviewed branch, then separately perform credentialed provider sends, public webhook round trips, and supervised deployment checks.
+6. **Pending operational gate:** separately perform credentialed provider sends, public webhook round trips, and supervised deployment checks.

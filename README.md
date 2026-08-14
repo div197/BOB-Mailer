@@ -68,6 +68,9 @@ uv run bob-mailer --help
 `pip install -r requirements.txt` remains available for environments that do
 not use uv, but the lockfile is the release reproducibility boundary.
 
+This repository intentionally has no GitHub Actions workflows. Run the local
+`uv` verification commands above before committing or publishing changes.
+
 ## Configuration
 
 Copy the example file and keep the real file untracked:
