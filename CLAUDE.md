@@ -76,6 +76,7 @@ through the adapter contract when supported.
 | `src/campaigns.py` | campaign/variant persistence and recipient state transitions |
 | `src/api.py` | authenticated agent-first JSON API, request/body/CORS controls |
 | `src/templates.py` | strict Jinja rendering, safe template paths, sanitized HTML |
+| `src/template_artifacts.py` | immutable compiled-template contract, hashes, and variable declarations |
 | `src/time_utils.py` | aware UTC serialization and legacy timestamp parsing |
 
 ## Provider configuration
@@ -114,8 +115,11 @@ implementation inside queue, campaign, or API code; register an adapter in
 2. Preserve migration compatibility for existing SQLite rows and old env names.
 3. Add a focused regression test for each state, security, or provider-shape
    invariant changed.
-4. Run the complete local checks before claiming completion.
-5. Inspect `git diff` for secrets, accidental generated files, and version
+4. For template sends, preserve the exact artifact ID, revision, and content
+   hash on the queued job; never resolve a mutable template name at delivery
+   time.
+5. Run the complete local checks before claiming completion.
+6. Inspect `git diff` for secrets, accidental generated files, and version
    drift. Keep `.env`, databases, `.venv`, and logs untracked.
 
 Avoid introducing Celery, Temporal, Redis, a web framework, or a frontend only

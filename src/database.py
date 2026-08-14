@@ -19,6 +19,10 @@ from pathlib import Path
 import logging
 
 from .config import settings
+from .template_artifacts import (
+    TemplateArtifactError,
+    validate_template_artifact_reference,
+)
 from .time_utils import is_due, parse_datetime, utc_iso, utc_now
 
 logger = logging.getLogger(__name__)
@@ -75,6 +79,11 @@ class EmailJob:
     # Template support
     template: str | None = None
     template_data: dict | None = None
+    # Immutable compiled-template provenance.  Legacy template fields remain
+    # readable, but a published artifact reference is the stronger identity.
+    template_artifact_id: str | None = None
+    template_artifact_revision: int | None = None
+    template_artifact_sha256: str | None = None
 
     # Attachments
     attachments: list[dict] | None = None
@@ -110,6 +119,15 @@ class EmailJob:
     tags: list[str] | None = None
     metadata: dict | None = None
     batch_id: str | None = None
+
+    def __post_init__(self):
+        """Enforce immutable artifact provenance at the persistence entity boundary."""
+
+        validate_template_artifact_reference(
+            self.template_artifact_id,
+            self.template_artifact_revision,
+            self.template_artifact_sha256,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to dictionary"""
@@ -187,6 +205,9 @@ class Database:
         reply_to TEXT,
         template TEXT,
         template_data TEXT,
+        template_artifact_id TEXT,
+        template_artifact_revision INTEGER,
+        template_artifact_sha256 TEXT,
         attachments TEXT,
         track_clicks INTEGER DEFAULT 1,
         track_opens INTEGER DEFAULT 1,
@@ -289,6 +310,22 @@ class Database:
         with self.connection() as conn:
             conn.executescript(self.SCHEMA)
             self._ensure_columns(conn)
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS prevent_template_artifact_rewrite
+                BEFORE UPDATE OF
+                    template_artifact_id,
+                    template_artifact_revision,
+                    template_artifact_sha256
+                ON email_jobs
+                WHEN OLD.template_artifact_id IS NOT NEW.template_artifact_id
+                  OR OLD.template_artifact_revision IS NOT NEW.template_artifact_revision
+                  OR OLD.template_artifact_sha256 IS NOT NEW.template_artifact_sha256
+                BEGIN
+                    SELECT RAISE(ABORT, 'template artifact provenance is immutable');
+                END
+                """
+            )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_lease ON email_jobs(lease_until)")
             conn.commit()
 
@@ -304,6 +341,9 @@ class Database:
             ('worker_id', 'TEXT'),
             ('lease_until', 'TEXT'),
             ('submitted_at', 'TEXT'),
+            ('template_artifact_id', 'TEXT'),
+            ('template_artifact_revision', 'INTEGER'),
+            ('template_artifact_sha256', 'TEXT'),
         ):
             if name not in existing:
                 conn.execute(f"ALTER TABLE email_jobs ADD COLUMN {name} {definition}")
@@ -355,6 +395,7 @@ class JobRepository:
                 INSERT INTO email_jobs (
                     id, to_recipients, cc, bcc, subject, html, text,
                     from_email, from_name, reply_to, template, template_data,
+                    template_artifact_id, template_artifact_revision, template_artifact_sha256,
                     attachments, track_clicks, track_opens, client_reference,
                     priority, status, retries, max_retries, created_at,
                     scheduled_at, started_at, submitted_at, completed_at, result, error,
@@ -363,6 +404,7 @@ class JobRepository:
                 ) VALUES (
                     :id, :to, :cc, :bcc, :subject, :html, :text,
                     :from_email, :from_name, :reply_to, :template, :template_data,
+                    :template_artifact_id, :template_artifact_revision, :template_artifact_sha256,
                     :attachments, :track_clicks, :track_opens, :client_reference,
                     :priority, :status, :retries, :max_retries, :created_at,
                     :scheduled_at, :started_at, :submitted_at, :completed_at, :result, :error,
@@ -394,6 +436,28 @@ class JobRepository:
         data = job.to_dict()
 
         with self.db.connection() as conn:
+            existing = conn.execute(
+                """
+                SELECT template_artifact_id,
+                       template_artifact_revision,
+                       template_artifact_sha256
+                FROM email_jobs
+                WHERE id = ?
+                """,
+                (job.id,),
+            ).fetchone()
+            if existing is not None:
+                current_reference = (
+                    job.template_artifact_id,
+                    job.template_artifact_revision,
+                    job.template_artifact_sha256,
+                )
+                stored_reference = tuple(existing)
+                if current_reference != stored_reference:
+                    raise TemplateArtifactError(
+                        "template artifact provenance is immutable once queued"
+                    )
+
             cursor = conn.execute("""
                 UPDATE email_jobs SET
                     to_recipients = :to, cc = :cc, bcc = :bcc,
@@ -401,6 +465,9 @@ class JobRepository:
                     from_email = :from_email, from_name = :from_name,
                     reply_to = :reply_to, template = :template,
                     template_data = :template_data, attachments = :attachments,
+                    template_artifact_id = :template_artifact_id,
+                    template_artifact_revision = :template_artifact_revision,
+                    template_artifact_sha256 = :template_artifact_sha256,
                     track_clicks = :track_clicks, track_opens = :track_opens,
                     client_reference = :client_reference, priority = :priority,
                     status = :status, retries = :retries, max_retries = :max_retries,

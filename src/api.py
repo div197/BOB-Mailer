@@ -19,6 +19,7 @@ from typing import Any
 from collections.abc import Callable
 
 from .config import settings
+from .exceptions import ValidationError
 from .time_utils import utc_iso
 
 logger = logging.getLogger(__name__)
@@ -536,6 +537,9 @@ def enqueue_email(request: Request):
             attachments=data.get('attachments'),
             template=data.get('template'),
             template_data=data.get('template_data'),
+            template_artifact_id=data.get('template_artifact_id'),
+            template_artifact_revision=data.get('template_artifact_revision'),
+            template_artifact_sha256=data.get('template_artifact_sha256'),
             track_clicks=data.get('track_clicks', True),
             track_opens=data.get('track_opens', True),
             client_reference=data.get('client_reference'),
@@ -546,9 +550,14 @@ def enqueue_email(request: Request):
 
         return success_response({
             'job_id': job.id,
-            'status': job.status
+            'status': job.status,
+            'template_artifact_id': job.template_artifact_id,
+            'template_artifact_revision': job.template_artifact_revision,
+            'template_artifact_sha256': job.template_artifact_sha256,
         }, 'Email queued successfully')
 
+    except ValidationError as exc:
+        return error_response(exc.message, 400, 'INVALID_QUEUE_REQUEST')
     except (KeyError, TypeError, ValueError) as exc:
         return error_response(str(exc), 400, 'INVALID_QUEUE_REQUEST')
     except Exception:
@@ -592,6 +601,9 @@ def list_jobs(request: Request):
                     'subject': j.subject,
                     'status': j.status,
                     'priority': j.priority,
+                    'template_artifact_id': j.template_artifact_id,
+                    'template_artifact_revision': j.template_artifact_revision,
+                    'template_artifact_sha256': j.template_artifact_sha256,
                     'created_at': j.created_at
                 }
                 for j in jobs
@@ -631,7 +643,10 @@ def get_job(request: Request, job_id: str):
             'submitted_at': job.submitted_at,
             'completed_at': job.completed_at,
             'error': job.error,
-            'request_id': job.request_id
+            'request_id': job.request_id,
+            'template_artifact_id': job.template_artifact_id,
+            'template_artifact_revision': job.template_artifact_revision,
+            'template_artifact_sha256': job.template_artifact_sha256,
         })
 
     except Exception:
