@@ -8,7 +8,7 @@ import sqlite3
 import time
 from datetime import UTC, datetime
 from urllib.error import HTTPError
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 from urllib.request import Request as URLRequest
 from urllib.request import urlopen
 
@@ -530,6 +530,11 @@ def test_zeptomail_producer_signature_and_webhook_receipt_idempotency(tmp_path):
 
     first = handler.handle(payload, signature=signature, raw_body=raw_body)
     duplicate = handler.handle(payload, signature=signature, raw_body=raw_body)
+    stale_signature = (
+        f"ts={int(time.time() * 1000) - (settings.webhook_signature_ttl_seconds + 1) * 1000};"
+        f"s={base64.b64encode(digest).decode()};"
+        "s-algorithm=HmacSHA256"
+    )
 
     assert first["success"] is True
     assert first["event_type"] == "bounced"
@@ -537,6 +542,89 @@ def test_zeptomail_producer_signature_and_webhook_receipt_idempotency(tmp_path):
     assert len(received) == 1
     assert received[0].recipient == "person@example.com"
     assert received[0].bounce_type == "hard"
+    assert handler.verify_signature(raw_body, stale_signature) is False
+
+
+def test_api_webhook_accepts_zeptomail_form_encoding_and_rejects_replay_or_bad_signature(
+    tmp_path, monkeypatch
+):
+    import src.webhooks as webhooks_module
+
+    secret = "api-webhook-test-secret"
+    database = Database(str(tmp_path / "api-webhooks.sqlite"))
+    handler = WebhookHandler(secret_key=secret, db=database)
+    received = []
+    handler._callbacks = {WebhookEventType.DELIVERED: [received.append]}
+    monkeypatch.setattr(webhooks_module, "get_webhook_handler", lambda: handler)
+
+    payload = {
+        "event_name": "delivered",
+        "webhook_request_id": "api-event-123",
+        "event_message": {
+            "email_info": {
+                "to": [{"email_address": {"address": "person@example.com"}}],
+                "email_reference": "provider-message-123",
+                "client_reference": "job:job-123",
+                "subject": "Subject with spaces",
+            }
+        },
+        "event_data": {"details": {"time": "2026-08-14T12:00:00Z"}},
+    }
+    serialized = json.dumps(payload, separators=(",", ":"))
+    raw_body = f"data={quote_plus(serialized)}".encode()
+    digest = hmac.new(secret.encode(), serialized.encode(), hashlib.sha256).digest()
+    encoded_signature = quote(base64.b64encode(digest).decode(), safe="")
+    signature = (
+        f"ts={int(time.time() * 1000)};"
+        f"s={encoded_signature};"
+        "s-algorithm=HmacSHA256"
+    )
+    bad_digest = hmac.new(b"wrong-secret", serialized.encode(), hashlib.sha256).digest()
+    bad_signature = (
+        f"ts={int(time.time() * 1000)};"
+        f"s={quote(base64.b64encode(bad_digest).decode(), safe='')};"
+        "s-algorithm=HmacSHA256"
+    )
+
+    server = BOBAPIServer(host="127.0.0.1", port=0)
+    server.start(blocking=False)
+    port = server._server.server_address[1]
+    url = f"http://127.0.0.1:{port}/api/webhooks/zeptomail"
+    request = URLRequest(
+        url,
+        data=raw_body,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "producer-signature": signature,
+        },
+    )
+
+    try:
+        with urlopen(request, timeout=3) as response:
+            first_body = json.loads(response.read())
+        assert first_body["success"] is True
+        assert first_body["event_type"] == "delivered"
+        assert received[0].job_id == "job-123"
+        assert received[0].recipient == "person@example.com"
+
+        with urlopen(request, timeout=3) as response:
+            duplicate_body = json.loads(response.read())
+        assert duplicate_body["duplicate"] is True
+        assert len(received) == 1
+
+        bad_request = URLRequest(
+            url,
+            data=raw_body,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "producer-signature": bad_signature,
+            },
+        )
+        with pytest.raises(HTTPError) as invalid:
+            urlopen(bad_request, timeout=3)
+        assert invalid.value.code == 400
+    finally:
+        server.stop()
 
 
 def test_api_is_public_for_liveness_but_protected_for_operational_routes():

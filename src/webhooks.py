@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from enum import Enum
 import threading
 import queue
-from urllib.parse import unquote
+from urllib.parse import unquote, unquote_plus
 
 from .config import settings
 from .database import Database
@@ -258,8 +258,11 @@ class WebhookHandler:
                     logger.warning("Unsupported webhook signature algorithm")
                     return False
 
-                decoded_body = unquote(payload.decode("utf-8"))
-                data_to_sign = decoded_body.split("=", 1)[1] if "=" in decoded_body else decoded_body
+                decoded_body = payload.decode("utf-8")
+                if decoded_body.startswith("data="):
+                    data_to_sign = unquote_plus(decoded_body.split("=", 1)[1])
+                else:
+                    data_to_sign = unquote(decoded_body)
                 expected = hmac.new(
                     self.secret_key.encode("utf-8"),
                     data_to_sign.encode("utf-8"),
@@ -731,7 +734,7 @@ class WebhookServer:
                     body = self.rfile.read(content_length)
 
                     try:
-                        decoded = unquote(body.decode('utf-8'))
+                        decoded = unquote_plus(body.decode('utf-8'))
                         if decoded.startswith('data='):
                             decoded = decoded.split('=', 1)[1]
                         payload = json.loads(decoded)
