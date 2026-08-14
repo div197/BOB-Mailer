@@ -15,13 +15,14 @@ import json
 import sqlite3
 import logging
 import threading
-from datetime import datetime
-from typing import Dict, Any, Optional, List
-from dataclasses import dataclass, asdict
+from datetime import timedelta
+from typing import Any
+from dataclasses import dataclass
 from enum import Enum
 from contextlib import contextmanager
 
 from .config import settings
+from .time_utils import utc_iso, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -93,13 +94,13 @@ class AuditEntry:
     severity: AuditSeverity
     component: str
     message: str
-    details: Dict[str, Any]
-    user_id: Optional[str] = None
-    ip_address: Optional[str] = None
-    request_id: Optional[str] = None
-    duration_ms: Optional[float] = None
+    details: dict[str, Any]
+    user_id: str | None = None
+    ip_address: str | None = None
+    request_id: str | None = None
+    duration_ms: float | None = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "timestamp": self.timestamp,
@@ -183,7 +184,7 @@ class AuditLogger:
         action: AuditAction,
         component: str,
         message: str,
-        details: Dict[str, Any] = None,
+        details: dict[str, Any] = None,
         severity: AuditSeverity = AuditSeverity.INFO,
         user_id: str = None,
         ip_address: str = None,
@@ -199,7 +200,7 @@ class AuditLogger:
         import uuid
 
         entry_id = str(uuid.uuid4())
-        timestamp = datetime.utcnow().isoformat()
+        timestamp = utc_iso()
 
         with self._connection() as conn:
             conn.execute("""
@@ -308,7 +309,7 @@ class AuditLogger:
         end_time: str = None,
         limit: int = 100,
         offset: int = 0
-    ) -> List[AuditEntry]:
+    ) -> list[AuditEntry]:
         """Query audit logs"""
         conditions = []
         params = []
@@ -357,9 +358,9 @@ class AuditLogger:
             duration_ms=row['duration_ms']
         )
 
-    def get_stats(self, hours: int = 24) -> Dict[str, Any]:
+    def get_stats(self, hours: int = 24) -> dict[str, Any]:
         """Get audit statistics"""
-        start_time = (datetime.utcnow() - timedelta(hours=hours)).isoformat()
+        start_time = utc_iso(utc_now() - timedelta(hours=hours))
 
         with self._connection() as conn:
             # Count by action
@@ -396,7 +397,7 @@ class AuditLogger:
 
     def cleanup(self, days: int = 90) -> int:
         """Clean up old audit logs"""
-        cutoff = (datetime.utcnow() - timedelta(days=days)).isoformat()
+        cutoff = utc_iso(utc_now() - timedelta(days=days))
 
         with self._connection() as conn:
             cursor = conn.execute(
@@ -407,15 +408,11 @@ class AuditLogger:
             return cursor.rowcount
 
 
-# Need to import timedelta
-from datetime import timedelta
-
-
 # =============================================================================
 # Global Instance
 # =============================================================================
 
-_audit_logger: Optional[AuditLogger] = None
+_audit_logger: AuditLogger | None = None
 
 
 def get_audit_logger() -> AuditLogger:

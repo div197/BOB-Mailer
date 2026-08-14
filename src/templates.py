@@ -4,11 +4,12 @@ Template Manager for BOB Mailer
 Handles email templates with Markdown → HTML conversion
 """
 
-import os
 from pathlib import Path
-from typing import Dict, Any
+from typing import Any
 import markdown
-from jinja2 import Template
+from jinja2 import Environment, FileSystemLoader, StrictUndefined
+
+from .sanitize import sanitize_html
 
 # Optional CSS inlining (for email compatibility)
 try:
@@ -32,6 +33,11 @@ class TemplateManager:
             template_dir = Path(__file__).parent.parent / "templates"
         self.template_dir = Path(template_dir)
         self.template_dir.mkdir(parents=True, exist_ok=True)
+        self._environment = Environment(
+            loader=FileSystemLoader(str(self.template_dir)),
+            undefined=StrictUndefined,
+            autoescape=False,
+        )
 
         # Auto-create default templates if directory is empty
         if auto_create_defaults:
@@ -40,7 +46,7 @@ class TemplateManager:
     def render(
         self,
         template_name: str,
-        data: Dict[str, Any],
+        data: dict[str, Any],
         format: str = "html"
     ) -> str:
         """
@@ -54,24 +60,25 @@ class TemplateManager:
         Returns:
             Rendered content
         """
-        template_path = self.template_dir / f"{template_name}.md"
+        template_path = self._resolve_template_path(template_name)
 
         if not template_path.exists():
             raise FileNotFoundError(f"Template not found: {template_path}")
 
-        # Read template
-        content = template_path.read_text()
-
-        # Render with Jinja2
-        template = Template(content)
+        # Render through a loader with strict missing-variable errors.
+        template = self._environment.get_template(template_path.name)
         rendered = template.render(**data)
 
         # Convert to HTML if needed
         if format == "html":
             rendered = markdown.markdown(rendered)
+            cleaned = sanitize_html(rendered)
+            rendered = cleaned.value if cleaned.valid else rendered
             # Inline CSS for email compatibility (if premailer available)
             if transform:
-                rendered = transform(rendered)
+                rendered = transform(rendered, allow_network=False)
+        elif format != "text":
+            raise ValueError("format must be 'html' or 'text'")
 
         return rendered
 
@@ -83,8 +90,19 @@ class TemplateManager:
             name: Template name
             content: Template content (Markdown)
         """
-        template_path = self.template_dir / f"{name}.md"
-        template_path.write_text(content)
+        template_path = self._resolve_template_path(name)
+        template_path.write_text(content, encoding="utf-8")
+
+    def _resolve_template_path(self, name: str) -> Path:
+        """Resolve a simple Markdown template name without path traversal."""
+
+        candidate = Path(name)
+        if candidate.name != name or candidate.suffix not in ("", ".md"):
+            raise ValueError("Template name must be a simple Markdown filename")
+        stem = candidate.stem
+        if not stem or stem in {".", ".."}:
+            raise ValueError("Invalid template name")
+        return self.template_dir / f"{stem}.md"
 
     def list_templates(self) -> list[str]:
         """List all available templates"""
@@ -98,7 +116,7 @@ class TemplateManager:
         for name, content in DEFAULT_TEMPLATES.items():
             template_path = self.template_dir / f"{name}.md"
             if not template_path.exists():
-                template_path.write_text(content)
+                template_path.write_text(content, encoding="utf-8")
 
         # Also create a basic welcome template
         welcome_path = self.template_dir / "welcome.md"
@@ -123,7 +141,7 @@ The {{app_name}} Team
 ---
 
 *You received this email because you signed up for {{app_name}}.*
-""")
+""", encoding="utf-8")
 
         # Create a simple notification template
         notification_path = self.template_dir / "notification.md"
@@ -134,14 +152,14 @@ Dear {{name}},
 
 {{message}}
 
-{{#if action_url}}
+{% if action_url|default(false) %}
 [{{action_text}}]({{action_url}})
-{{/if action_url}}
+{% endif %}
 
 ---
 
 *Sent by BOB Mailer*
-""")
+""", encoding="utf-8")
 
 
 # Predefined templates
@@ -183,9 +201,9 @@ Dear {{student_name}},
 ## {{notification_type}}
 
 **Exam:** {{exam_name}}
-{{#if important_date}}
+{% if important_date|default(false) %}
 **Important Date:** {{important_date}}
-{{/if important_date}}
+{% endif %}
 
 ### Details
 

@@ -7,11 +7,10 @@ Advanced campaign management with A/B testing support
 
 import json
 import uuid
-import random
+import math
 import sqlite3
-from datetime import datetime, timedelta
-from typing import Dict, Any, Optional, List, Callable
-from dataclasses import dataclass, asdict, field
+from typing import Any
+from dataclasses import dataclass, field
 from enum import Enum
 from contextlib import contextmanager
 import threading
@@ -19,6 +18,9 @@ import logging
 import hashlib
 
 from .config import settings
+from .sanitize import sanitize_email_list
+from .time_utils import utc_iso
+import builtins
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +56,7 @@ class Variant:
     opened: int = 0
     clicked: int = 0
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "name": self.name,
@@ -71,6 +73,20 @@ class Variant:
             }
         }
 
+    def to_storage_dict(self) -> dict[str, Any]:
+        """Serialize without Enum instances for SQLite JSON storage."""
+        return {
+            "id": self.id,
+            "name": self.name,
+            "type": self.type.value,
+            "value": self.value,
+            "weight": self.weight,
+            "sent": self.sent,
+            "delivered": self.delivered,
+            "opened": self.opened,
+            "clicked": self.clicked,
+        }
+
 
 @dataclass
 class Campaign:
@@ -80,24 +96,24 @@ class Campaign:
     status: CampaignStatus
     subject: str
     html_content: str
-    text_content: Optional[str] = None
-    from_email: Optional[str] = None
-    from_name: Optional[str] = None
-    reply_to: Optional[str] = None
+    text_content: str | None = None
+    from_email: str | None = None
+    from_name: str | None = None
+    reply_to: str | None = None
 
     # Audience
-    recipients: List[str] = field(default_factory=list)
-    segment_id: Optional[str] = None
+    recipients: list[str] = field(default_factory=list)
+    segment_id: str | None = None
 
     # Scheduling
-    scheduled_at: Optional[str] = None
-    send_window_start: Optional[str] = None  # HH:MM format
-    send_window_end: Optional[str] = None
+    scheduled_at: str | None = None
+    send_window_start: str | None = None  # HH:MM format
+    send_window_end: str | None = None
     timezone: str = "UTC"
 
     # A/B Testing
     is_ab_test: bool = False
-    variants: List[Variant] = field(default_factory=list)
+    variants: list[Variant] = field(default_factory=list)
     winner_criteria: str = "open_rate"  # open_rate, click_rate, manual
     auto_select_winner: bool = True
     test_duration_hours: int = 24
@@ -106,15 +122,15 @@ class Campaign:
     # Tracking
     track_opens: bool = True
     track_clicks: bool = True
-    client_reference: Optional[str] = None
+    client_reference: str | None = None
 
     # Metadata
-    tags: List[str] = field(default_factory=list)
-    metadata: Dict[str, Any] = field(default_factory=dict)
-    created_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
-    updated_at: Optional[str] = None
-    started_at: Optional[str] = None
-    completed_at: Optional[str] = None
+    tags: list[str] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    created_at: str = field(default_factory=utc_iso)
+    updated_at: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
 
     # Metrics
     total_recipients: int = 0
@@ -123,9 +139,11 @@ class Campaign:
     total_opened: int = 0
     total_clicked: int = 0
     total_bounced: int = 0
+    total_soft_bounced: int = 0
+    total_complained: int = 0
     total_unsubscribed: int = 0
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         data = {
             "id": self.id,
             "name": self.name,
@@ -147,6 +165,8 @@ class Campaign:
                 "opened": self.total_opened,
                 "clicked": self.total_clicked,
                 "bounced": self.total_bounced,
+                "soft_bounced": self.total_soft_bounced,
+                "complained": self.total_complained,
                 "delivery_rate": round(self.total_delivered / self.total_sent * 100, 2) if self.total_sent > 0 else 0,
                 "open_rate": round(self.total_opened / self.total_delivered * 100, 2) if self.total_delivered > 0 else 0,
                 "click_rate": round(self.total_clicked / self.total_opened * 100, 2) if self.total_opened > 0 else 0
@@ -207,6 +227,8 @@ class CampaignManager:
         total_opened INTEGER DEFAULT 0,
         total_clicked INTEGER DEFAULT 0,
         total_bounced INTEGER DEFAULT 0,
+        total_soft_bounced INTEGER DEFAULT 0,
+        total_complained INTEGER DEFAULT 0,
         total_unsubscribed INTEGER DEFAULT 0
     );
 
@@ -222,10 +244,16 @@ class CampaignManager:
         variant_id TEXT,
         status TEXT DEFAULT 'pending',  -- pending, sent, delivered, opened, clicked, bounced, unsubscribed
         job_id TEXT,
+        queued_at TEXT,
         sent_at TEXT,
         delivered_at TEXT,
         opened_at TEXT,
         clicked_at TEXT,
+        bounced_at TEXT,
+        soft_bounced_at TEXT,
+        complained_at TEXT,
+        unsubscribed_at TEXT,
+        cancelled_at TEXT,
         metadata TEXT,
         FOREIGN KEY (campaign_id) REFERENCES campaigns(id),
         UNIQUE(campaign_id, email)
@@ -267,14 +295,42 @@ class CampaignManager:
         """Initialize database tables"""
         with self._connection() as conn:
             conn.executescript(self.SCHEMA)
+            self._ensure_columns(conn)
             conn.commit()
+
+    @staticmethod
+    def _ensure_columns(conn):
+        """Migrate campaign tables created by v2 without destructive replacement."""
+        campaign_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(campaigns)").fetchall()
+        }
+        for name, definition in (
+            ("total_soft_bounced", "INTEGER DEFAULT 0"),
+            ("total_complained", "INTEGER DEFAULT 0"),
+        ):
+            if name not in campaign_columns:
+                conn.execute(f"ALTER TABLE campaigns ADD COLUMN {name} {definition}")
+
+        recipient_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(campaign_recipients)").fetchall()
+        }
+        for name in (
+            "queued_at", "bounced_at", "soft_bounced_at", "complained_at",
+            "unsubscribed_at", "cancelled_at",
+        ):
+            if name not in recipient_columns:
+                conn.execute(f"ALTER TABLE campaign_recipients ADD COLUMN {name} TEXT")
 
     @contextmanager
     def _connection(self):
         """Get thread-local database connection"""
         if not hasattr(self._local, 'conn') or self._local.conn is None:
+            from pathlib import Path
+            Path(self.db_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
             self._local.conn = sqlite3.connect(self.db_path, check_same_thread=False)
             self._local.conn.row_factory = sqlite3.Row
+            self._local.conn.execute("PRAGMA foreign_keys = ON")
+            self._local.conn.execute("PRAGMA busy_timeout = 30000")
         try:
             yield self._local.conn
         except Exception:
@@ -304,6 +360,18 @@ class CampaignManager:
         Returns:
             Created campaign
         """
+        if not str(name).strip() or not str(subject).strip() or not str(html_content).strip():
+            raise ValueError("Campaign name, subject, and HTML content are required")
+
+        raw_recipients = kwargs.get("recipients", []) or []
+        if raw_recipients:
+            recipient_result = sanitize_email_list(raw_recipients)
+            if recipient_result.errors:
+                raise ValueError("Invalid campaign recipient list: " + "; ".join(recipient_result.errors))
+            recipients = recipient_result.value
+        else:
+            recipients = []
+
         campaign_id = str(uuid.uuid4())
 
         campaign = Campaign(
@@ -313,16 +381,24 @@ class CampaignManager:
             subject=subject,
             html_content=html_content,
             text_content=kwargs.get('text_content'),
-            from_email=kwargs.get('from_email', settings.zepomail_from_email),
-            from_name=kwargs.get('from_name', settings.zepomail_from_name),
+            from_email=kwargs.get('from_email', settings.zeptomail_from_email),
+            from_name=kwargs.get('from_name', settings.zeptomail_from_name),
             reply_to=kwargs.get('reply_to'),
-            recipients=kwargs.get('recipients', []),
+            recipients=recipients,
             segment_id=kwargs.get('segment_id'),
             scheduled_at=kwargs.get('scheduled_at'),
+            send_window_start=kwargs.get('send_window_start'),
+            send_window_end=kwargs.get('send_window_end'),
+            timezone=kwargs.get('timezone', 'UTC'),
             is_ab_test=kwargs.get('is_ab_test', False),
             variants=[],
+            winner_criteria=kwargs.get('winner_criteria', 'open_rate'),
+            auto_select_winner=kwargs.get('auto_select_winner', True),
+            test_duration_hours=kwargs.get('test_duration_hours', 24),
+            test_percentage=kwargs.get('test_percentage', 20.0),
             track_opens=kwargs.get('track_opens', True),
             track_clicks=kwargs.get('track_clicks', True),
+            client_reference=kwargs.get('client_reference'),
             tags=kwargs.get('tags', []),
             metadata=kwargs.get('metadata', {})
         )
@@ -339,7 +415,7 @@ class CampaignManager:
         """Save campaign to database"""
         with self._connection() as conn:
             conn.execute("""
-                INSERT OR REPLACE INTO campaigns (
+                INSERT INTO campaigns (
                     id, name, status, subject, html_content, text_content,
                     from_email, from_name, reply_to, recipients, segment_id,
                     scheduled_at, send_window_start, send_window_end, timezone,
@@ -348,8 +424,47 @@ class CampaignManager:
                     client_reference, tags, metadata, created_at, updated_at,
                     started_at, completed_at, total_recipients, total_sent,
                     total_delivered, total_opened, total_clicked, total_bounced,
-                    total_unsubscribed
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    total_soft_bounced, total_complained, total_unsubscribed
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    status = excluded.status,
+                    subject = excluded.subject,
+                    html_content = excluded.html_content,
+                    text_content = excluded.text_content,
+                    from_email = excluded.from_email,
+                    from_name = excluded.from_name,
+                    reply_to = excluded.reply_to,
+                    recipients = excluded.recipients,
+                    segment_id = excluded.segment_id,
+                    scheduled_at = excluded.scheduled_at,
+                    send_window_start = excluded.send_window_start,
+                    send_window_end = excluded.send_window_end,
+                    timezone = excluded.timezone,
+                    is_ab_test = excluded.is_ab_test,
+                    variants = excluded.variants,
+                    winner_criteria = excluded.winner_criteria,
+                    auto_select_winner = excluded.auto_select_winner,
+                    test_duration_hours = excluded.test_duration_hours,
+                    test_percentage = excluded.test_percentage,
+                    track_opens = excluded.track_opens,
+                    track_clicks = excluded.track_clicks,
+                    client_reference = excluded.client_reference,
+                    tags = excluded.tags,
+                    metadata = excluded.metadata,
+                    created_at = excluded.created_at,
+                    updated_at = excluded.updated_at,
+                    started_at = excluded.started_at,
+                    completed_at = excluded.completed_at,
+                    total_recipients = excluded.total_recipients,
+                    total_sent = excluded.total_sent,
+                    total_delivered = excluded.total_delivered,
+                    total_opened = excluded.total_opened,
+                    total_clicked = excluded.total_clicked,
+                    total_bounced = excluded.total_bounced,
+                    total_soft_bounced = excluded.total_soft_bounced,
+                    total_complained = excluded.total_complained,
+                    total_unsubscribed = excluded.total_unsubscribed
             """, (
                 campaign.id, campaign.name, campaign.status.value,
                 campaign.subject, campaign.html_content, campaign.text_content,
@@ -357,7 +472,7 @@ class CampaignManager:
                 json.dumps(campaign.recipients), campaign.segment_id,
                 campaign.scheduled_at, campaign.send_window_start, campaign.send_window_end,
                 campaign.timezone, int(campaign.is_ab_test),
-                json.dumps([asdict(v) for v in campaign.variants] if campaign.variants else []),
+                json.dumps([v.to_storage_dict() for v in campaign.variants] if campaign.variants else []),
                 campaign.winner_criteria, int(campaign.auto_select_winner),
                 campaign.test_duration_hours, campaign.test_percentage,
                 int(campaign.track_opens), int(campaign.track_clicks),
@@ -365,11 +480,12 @@ class CampaignManager:
                 json.dumps(campaign.metadata), campaign.created_at, campaign.updated_at,
                 campaign.started_at, campaign.completed_at, campaign.total_recipients,
                 campaign.total_sent, campaign.total_delivered, campaign.total_opened,
-                campaign.total_clicked, campaign.total_bounced, campaign.total_unsubscribed
+                campaign.total_clicked, campaign.total_bounced, campaign.total_soft_bounced,
+                campaign.total_complained, campaign.total_unsubscribed
             ))
             conn.commit()
 
-    def get(self, campaign_id: str) -> Optional[Campaign]:
+    def get(self, campaign_id: str) -> Campaign | None:
         """Get campaign by ID"""
         with self._connection() as conn:
             row = conn.execute(
@@ -436,6 +552,8 @@ class CampaignManager:
             total_opened=row['total_opened'],
             total_clicked=row['total_clicked'],
             total_bounced=row['total_bounced'],
+            total_soft_bounced=row['total_soft_bounced'] or 0,
+            total_complained=row['total_complained'] or 0,
             total_unsubscribed=row['total_unsubscribed']
         )
 
@@ -444,7 +562,7 @@ class CampaignManager:
         status: CampaignStatus = None,
         limit: int = 50,
         offset: int = 0
-    ) -> List[Campaign]:
+    ) -> builtins.list[Campaign]:
         """List campaigns"""
         with self._connection() as conn:
             if status:
@@ -463,7 +581,7 @@ class CampaignManager:
 
             return [self._row_to_campaign(row) for row in rows]
 
-    def update(self, campaign_id: str, **updates) -> Optional[Campaign]:
+    def update(self, campaign_id: str, **updates) -> Campaign | None:
         """Update campaign"""
         campaign = self.get(campaign_id)
         if not campaign:
@@ -476,7 +594,7 @@ class CampaignManager:
             if hasattr(campaign, key):
                 setattr(campaign, key, value)
 
-        campaign.updated_at = datetime.utcnow().isoformat()
+        campaign.updated_at = utc_iso()
         self._save(campaign)
 
         return campaign
@@ -498,6 +616,24 @@ class CampaignManager:
 
         return True
 
+    def add_recipient(self, campaign_id: str, email: str) -> Campaign | None:
+        """Add one normalized recipient to a draft or scheduled campaign."""
+        campaign = self.get(campaign_id)
+        if not campaign:
+            return None
+        if campaign.status not in (CampaignStatus.DRAFT, CampaignStatus.SCHEDULED):
+            raise ValueError("Recipients can only be added before a campaign starts")
+        result = sanitize_email_list([email])
+        if not result.valid:
+            raise ValueError("Invalid campaign recipient: " + "; ".join(result.errors))
+        normalized = result.value[0]
+        if normalized not in campaign.recipients:
+            campaign.recipients.append(normalized)
+            campaign.total_recipients = len(campaign.recipients)
+            campaign.updated_at = utc_iso()
+            self._save(campaign)
+        return campaign
+
     # =========================================================================
     # A/B Testing
     # =========================================================================
@@ -509,7 +645,7 @@ class CampaignManager:
         variant_type: VariantType,
         value: Any,
         weight: float = 1.0
-    ) -> Optional[Variant]:
+    ) -> Variant | None:
         """
         Add A/B test variant to campaign
 
@@ -529,6 +665,8 @@ class CampaignManager:
 
         if campaign.status != CampaignStatus.DRAFT:
             raise ValueError("Can only add variants to draft campaigns")
+        if weight <= 0:
+            raise ValueError("Variant weight must be greater than zero")
 
         variant = Variant(
             id=str(uuid.uuid4())[:8],
@@ -540,7 +678,7 @@ class CampaignManager:
 
         campaign.variants.append(variant)
         campaign.is_ab_test = True
-        campaign.updated_at = datetime.utcnow().isoformat()
+        campaign.updated_at = utc_iso()
         self._save(campaign)
 
         logger.info(f"Added variant '{name}' to campaign {campaign_id}")
@@ -560,7 +698,7 @@ class CampaignManager:
         self._save(campaign)
         return True
 
-    def select_variant(self, campaign: Campaign, recipient_email: str) -> Optional[Variant]:
+    def select_variant(self, campaign: Campaign, recipient_email: str) -> Variant | None:
         """
         Select variant for recipient using consistent hashing
 
@@ -590,7 +728,7 @@ class CampaignManager:
 
         return campaign.variants[-1]
 
-    def calculate_ab_results(self, campaign_id: str) -> Dict[str, Any]:
+    def calculate_ab_results(self, campaign_id: str) -> dict[str, Any]:
         """
         Calculate A/B test results with statistical significance
 
@@ -639,25 +777,42 @@ class CampaignManager:
                         max_rate = rate
                         winner = r
 
-            # Simple confidence calculation (z-test approximation)
-            confidence = 0
+            # Two-proportion z-test.  The old implementation manufactured a
+            # confidence score from the percentage-point difference and did
+            # not use sample size, which made small noisy samples look certain.
+            confidence = 0.0
+            is_significant = False
             if len(results) >= 2 and winner:
-                # Get top 2 performers
                 sorted_results = sorted(
                     results,
                     key=lambda x: x['metrics'].get(campaign.winner_criteria, 0),
-                    reverse=True
+                    reverse=True,
                 )
-                if sorted_results[0]['metrics']['sent'] > 30 and sorted_results[1]['metrics']['sent'] > 30:
-                    p1 = sorted_results[0]['metrics'].get(campaign.winner_criteria, 0) / 100
-                    p2 = sorted_results[1]['metrics'].get(campaign.winner_criteria, 0) / 100
-                    n1 = sorted_results[0]['metrics']['sent']
-                    n2 = sorted_results[1]['metrics']['sent']
+                top = sorted_results[0]
+                runner_up = sorted_results[1]
+                if campaign.winner_criteria == "click_rate":
+                    success_a = top['metrics']['clicked']
+                    total_a = top['metrics']['opened']
+                    success_b = runner_up['metrics']['clicked']
+                    total_b = runner_up['metrics']['opened']
+                else:
+                    success_a = top['metrics']['opened']
+                    total_a = top['metrics']['delivered']
+                    success_b = runner_up['metrics']['opened']
+                    total_b = runner_up['metrics']['delivered']
 
-                    if p1 > p2 and p1 > 0:
-                        # Simplified significance
-                        diff = abs(p1 - p2)
-                        confidence = min(95, 50 + diff * 1000)
+                if total_a >= 30 and total_b >= 30:
+                    p_a = success_a / total_a
+                    p_b = success_b / total_b
+                    pooled = (success_a + success_b) / (total_a + total_b)
+                    standard_error = math.sqrt(
+                        pooled * (1 - pooled) * (1 / total_a + 1 / total_b)
+                    )
+                    if standard_error > 0 and p_a > p_b:
+                        z_score = (p_a - p_b) / standard_error
+                        p_value = math.erfc(abs(z_score) / math.sqrt(2))
+                        confidence = max(0.0, min(100.0, (1 - p_value) * 100))
+                        is_significant = confidence >= 95.0
 
             return {
                 "campaign_id": campaign_id,
@@ -665,15 +820,15 @@ class CampaignManager:
                 "winner": winner,
                 "winner_criteria": campaign.winner_criteria,
                 "confidence": round(confidence, 1),
-                "is_significant": confidence >= 95,
-                "calculated_at": datetime.utcnow().isoformat()
+                "is_significant": is_significant,
+                "calculated_at": utc_iso()
             }
 
     # =========================================================================
     # Campaign Execution
     # =========================================================================
 
-    def schedule(self, campaign_id: str, scheduled_at: str) -> Optional[Campaign]:
+    def schedule(self, campaign_id: str, scheduled_at: str) -> Campaign | None:
         """Schedule campaign for sending"""
         campaign = self.get(campaign_id)
         if not campaign:
@@ -687,7 +842,7 @@ class CampaignManager:
 
         campaign.status = CampaignStatus.SCHEDULED
         campaign.scheduled_at = scheduled_at
-        campaign.updated_at = datetime.utcnow().isoformat()
+        campaign.updated_at = utc_iso()
         self._save(campaign)
 
         # Create recipient records
@@ -696,7 +851,7 @@ class CampaignManager:
         logger.info(f"Scheduled campaign {campaign_id} for {scheduled_at}")
         return campaign
 
-    def start(self, campaign_id: str) -> Optional[Campaign]:
+    def start(self, campaign_id: str) -> Campaign | None:
         """Start campaign (immediate send)"""
         campaign = self.get(campaign_id)
         if not campaign:
@@ -709,7 +864,7 @@ class CampaignManager:
             raise ValueError("Campaign has no recipients")
 
         campaign.status = CampaignStatus.RUNNING
-        campaign.started_at = datetime.utcnow().isoformat()
+        campaign.started_at = utc_iso()
         self._save(campaign)
 
         # Create recipient records if not already done
@@ -781,9 +936,9 @@ class CampaignManager:
             for job_id, campaign_id, email in job_updates:
                 conn.execute("""
                     UPDATE campaign_recipients
-                    SET job_id = ?, status = 'queued'
+                    SET job_id = ?, status = 'queued', queued_at = ?
                     WHERE campaign_id = ? AND email = ?
-                """, (job_id, campaign_id, email))
+                """, (job_id, utc_iso(), campaign_id, email))
             conn.commit()
 
         logger.info(f"Enqueued {len(recipients_data)} emails for campaign {campaign.id}")
@@ -803,9 +958,16 @@ class CampaignManager:
                 except sqlite3.IntegrityError:
                     pass  # Already exists
 
+            conn.execute("""
+                UPDATE campaigns
+                SET total_recipients = (
+                    SELECT COUNT(*) FROM campaign_recipients WHERE campaign_id = ?
+                )
+                WHERE id = ?
+            """, (campaign.id, campaign.id))
             conn.commit()
 
-    def pause(self, campaign_id: str) -> Optional[Campaign]:
+    def pause(self, campaign_id: str) -> Campaign | None:
         """Pause running campaign"""
         campaign = self.get(campaign_id)
         if not campaign:
@@ -814,14 +976,26 @@ class CampaignManager:
         if campaign.status != CampaignStatus.RUNNING:
             raise ValueError("Can only pause running campaigns")
 
+        from .queue import get_queue
+        get_queue().cancel_by_client_reference_prefix(
+            f"campaign:{campaign_id}:", reason="campaign paused"
+        )
+        with self._connection() as conn:
+            conn.execute("""
+                UPDATE campaign_recipients
+                SET status = 'pending', job_id = NULL
+                WHERE campaign_id = ? AND status = 'queued'
+            """, (campaign_id,))
+            conn.commit()
+
         campaign.status = CampaignStatus.PAUSED
-        campaign.updated_at = datetime.utcnow().isoformat()
+        campaign.updated_at = utc_iso()
         self._save(campaign)
 
         logger.info(f"Paused campaign {campaign_id}")
         return campaign
 
-    def resume(self, campaign_id: str) -> Optional[Campaign]:
+    def resume(self, campaign_id: str) -> Campaign | None:
         """Resume paused campaign"""
         campaign = self.get(campaign_id)
         if not campaign:
@@ -831,8 +1005,10 @@ class CampaignManager:
             raise ValueError("Can only resume paused campaigns")
 
         campaign.status = CampaignStatus.RUNNING
-        campaign.updated_at = datetime.utcnow().isoformat()
+        campaign.updated_at = utc_iso()
         self._save(campaign)
+        self._create_recipient_records(campaign)
+        self._enqueue_campaign_emails(campaign)
 
         logger.info(f"Resumed campaign {campaign_id}")
         return campaign
@@ -842,17 +1018,28 @@ class CampaignManager:
         campaign = self.get(campaign_id)
         if campaign:
             campaign.status = CampaignStatus.COMPLETED
-            campaign.completed_at = datetime.utcnow().isoformat()
+            campaign.completed_at = utc_iso()
             self._save(campaign)
 
-    def cancel(self, campaign_id: str) -> Optional[Campaign]:
+    def cancel(self, campaign_id: str) -> Campaign | None:
         """Cancel campaign"""
         campaign = self.get(campaign_id)
         if not campaign:
             return None
 
         campaign.status = CampaignStatus.CANCELLED
-        campaign.updated_at = datetime.utcnow().isoformat()
+        campaign.updated_at = utc_iso()
+        from .queue import get_queue
+        get_queue().cancel_by_client_reference_prefix(
+            f"campaign:{campaign_id}:", reason="campaign cancelled"
+        )
+        with self._connection() as conn:
+            conn.execute("""
+                UPDATE campaign_recipients
+                SET status = 'cancelled', cancelled_at = ?
+                WHERE campaign_id = ? AND status IN ('pending', 'queued')
+            """, (utc_iso(), campaign_id))
+            conn.commit()
         self._save(campaign)
 
         logger.info(f"Cancelled campaign {campaign_id}")
@@ -867,27 +1054,65 @@ class CampaignManager:
         campaign_id: str,
         email: str,
         status: str,
-        metadata: Dict = None
+        metadata: dict = None
     ):
-        """Update recipient status"""
-        timestamp_field = f"{status}_at"
+        """Update a recipient through an allowlisted delivery state."""
+        timestamp_fields = {
+            "queued": "queued_at",
+            "sent": "sent_at",
+            "delivered": "delivered_at",
+            "opened": "opened_at",
+            "clicked": "clicked_at",
+            "bounced": "bounced_at",
+            "soft_bounced": "soft_bounced_at",
+            "complained": "complained_at",
+            "unsubscribed": "unsubscribed_at",
+            "cancelled": "cancelled_at",
+        }
+        status_rank = {
+            "pending": 0,
+            "queued": 1,
+            "sent": 2,
+            "delivered": 3,
+            "opened": 4,
+            "clicked": 5,
+            "soft_bounced": 6,
+            "bounced": 7,
+            "complained": 8,
+            "unsubscribed": 8,
+            "cancelled": 9,
+        }
+        if status not in timestamp_fields:
+            raise ValueError(f"Unsupported recipient status: {status}")
 
+        timestamp_field = timestamp_fields[status]
+        now = utc_iso()
         with self._connection() as conn:
+            row = conn.execute("""
+                SELECT status FROM campaign_recipients
+                WHERE campaign_id = ? AND email = ?
+            """, (campaign_id, email)).fetchone()
+            if not row:
+                return False
+
+            current_status = row["status"] or "pending"
+            next_status = status if status_rank.get(status, 0) >= status_rank.get(current_status, 0) else current_status
             conn.execute(f"""
                 UPDATE campaign_recipients
                 SET status = ?, {timestamp_field} = ?, metadata = COALESCE(?, metadata)
                 WHERE campaign_id = ? AND email = ?
             """, (
-                status,
-                datetime.utcnow().isoformat(),
+                next_status,
+                now,
                 json.dumps(metadata) if metadata else None,
                 campaign_id,
-                email
+                email,
             ))
             conn.commit()
 
         # Update campaign totals
         self._update_campaign_totals(campaign_id)
+        return True
 
     def _update_campaign_totals(self, campaign_id: str):
         """Recalculate campaign totals"""
@@ -895,11 +1120,13 @@ class CampaignManager:
             row = conn.execute("""
                 SELECT
                     COUNT(*) as total,
-                    SUM(CASE WHEN status != 'pending' THEN 1 ELSE 0 END) as sent,
+                    SUM(CASE WHEN status IN ('sent', 'delivered', 'opened', 'clicked', 'bounced', 'soft_bounced', 'complained', 'unsubscribed') THEN 1 ELSE 0 END) as sent,
                     SUM(CASE WHEN status IN ('delivered', 'opened', 'clicked') THEN 1 ELSE 0 END) as delivered,
                     SUM(CASE WHEN status IN ('opened', 'clicked') THEN 1 ELSE 0 END) as opened,
                     SUM(CASE WHEN status = 'clicked' THEN 1 ELSE 0 END) as clicked,
                     SUM(CASE WHEN status = 'bounced' THEN 1 ELSE 0 END) as bounced,
+                    SUM(CASE WHEN status = 'soft_bounced' THEN 1 ELSE 0 END) as soft_bounced,
+                    SUM(CASE WHEN status = 'complained' THEN 1 ELSE 0 END) as complained,
                     SUM(CASE WHEN status = 'unsubscribed' THEN 1 ELSE 0 END) as unsubscribed
                 FROM campaign_recipients
                 WHERE campaign_id = ?
@@ -909,7 +1136,8 @@ class CampaignManager:
                 conn.execute("""
                     UPDATE campaigns
                     SET total_sent = ?, total_delivered = ?, total_opened = ?,
-                        total_clicked = ?, total_bounced = ?, total_unsubscribed = ?
+                        total_clicked = ?, total_bounced = ?, total_soft_bounced = ?,
+                        total_complained = ?, total_unsubscribed = ?, total_recipients = ?
                     WHERE id = ?
                 """, (
                     row['sent'] or 0,
@@ -917,7 +1145,10 @@ class CampaignManager:
                     row['opened'] or 0,
                     row['clicked'] or 0,
                     row['bounced'] or 0,
+                    row['soft_bounced'] or 0,
+                    row['complained'] or 0,
                     row['unsubscribed'] or 0,
+                    row['total'] or 0,
                     campaign_id
                 ))
                 conn.commit()
@@ -927,7 +1158,7 @@ class CampaignManager:
 # Global Instance
 # =============================================================================
 
-_campaign_manager: Optional[CampaignManager] = None
+_campaign_manager: CampaignManager | None = None
 
 
 def get_campaign_manager() -> CampaignManager:

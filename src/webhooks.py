@@ -8,15 +8,20 @@ Handles delivery event webhooks from ZeptoMail
 import json
 import hmac
 import hashlib
+import base64
 import logging
-from datetime import datetime
-from typing import Dict, Any, Optional, List, Callable
-from dataclasses import dataclass, asdict
+import time
+from typing import Any
+from collections.abc import Callable
+from dataclasses import dataclass
 from enum import Enum
 import threading
 import queue
+from urllib.parse import unquote
 
 from .config import settings
+from .database import Database
+from .time_utils import utc_iso
 
 logger = logging.getLogger(__name__)
 
@@ -42,32 +47,32 @@ class WebhookEvent:
     type: WebhookEventType
     timestamp: str
     recipient: str
-    message_id: Optional[str] = None
-    request_id: Optional[str] = None
-    subject: Optional[str] = None
-    campaign_id: Optional[str] = None
-    job_id: Optional[str] = None
+    message_id: str | None = None
+    request_id: str | None = None
+    subject: str | None = None
+    campaign_id: str | None = None
+    job_id: str | None = None
 
     # Event-specific data
-    user_agent: Optional[str] = None
-    ip_address: Optional[str] = None
-    geo_location: Optional[Dict[str, Any]] = None
+    user_agent: str | None = None
+    ip_address: str | None = None
+    geo_location: dict[str, Any] | None = None
 
     # Click data
-    url: Optional[str] = None
+    url: str | None = None
 
     # Bounce data
-    bounce_type: Optional[str] = None
-    bounce_code: Optional[str] = None
-    bounce_description: Optional[str] = None
+    bounce_type: str | None = None
+    bounce_code: str | None = None
+    bounce_description: str | None = None
 
     # Complaint data
-    complaint_type: Optional[str] = None
+    complaint_type: str | None = None
 
     # Raw data
-    raw_payload: Optional[Dict[str, Any]] = None
+    raw_payload: dict[str, Any] | None = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "type": self.type.value,
@@ -104,16 +109,25 @@ class WebhookHandler:
         "delivered": WebhookEventType.DELIVERED,
         "opened": WebhookEventType.OPENED,
         "open": WebhookEventType.OPENED,
+        "email_open": WebhookEventType.OPENED,
+        "email_opened": WebhookEventType.OPENED,
+        "email_opens": WebhookEventType.OPENED,
         "clicked": WebhookEventType.CLICKED,
         "click": WebhookEventType.CLICKED,
+        "email_click": WebhookEventType.CLICKED,
+        "email_clicked": WebhookEventType.CLICKED,
+        "email_clicks": WebhookEventType.CLICKED,
         "bounced": WebhookEventType.BOUNCED,
         "bounce": WebhookEventType.BOUNCED,
         "hard_bounce": WebhookEventType.BOUNCED,
+        "hard_bounced": WebhookEventType.BOUNCED,
         "soft_bounce": WebhookEventType.SOFT_BOUNCED,
         "soft_bounced": WebhookEventType.SOFT_BOUNCED,
         "complaint": WebhookEventType.COMPLAINED,
         "complained": WebhookEventType.COMPLAINED,
         "spam_complaint": WebhookEventType.COMPLAINED,
+        "feedback_loop": WebhookEventType.COMPLAINED,
+        "fbl_complaint": WebhookEventType.COMPLAINED,
         "unsubscribed": WebhookEventType.UNSUBSCRIBED,
         "unsubscribe": WebhookEventType.UNSUBSCRIBED,
         "dropped": WebhookEventType.DROPPED,
@@ -122,7 +136,7 @@ class WebhookHandler:
         "defer": WebhookEventType.DEFERRED
     }
 
-    def __init__(self, secret_key: str = None):
+    def __init__(self, secret_key: str = None, db: Database = None):
         """
         Initialize webhook handler
 
@@ -130,12 +144,14 @@ class WebhookHandler:
             secret_key: Webhook signature secret (for verification)
         """
         self.secret_key = secret_key or settings.webhook_secret
-        self._callbacks: Dict[WebhookEventType, List[Callable]] = {}
+        self.db = db or Database()
+        self._callbacks: dict[WebhookEventType, list[Callable]] = {}
         self._event_queue: queue.Queue = queue.Queue(maxsize=10000)
-        self._processing_thread: Optional[threading.Thread] = None
+        self._processing_thread: threading.Thread | None = None
         self._running = False
         self._processed_count = 0
         self._error_count = 0
+        self._stats_lock = threading.Lock()
 
         # Register default callbacks
         self._register_default_callbacks()
@@ -188,7 +204,7 @@ class WebhookHandler:
                     WebhookEventType.OPENED: "opened",
                     WebhookEventType.CLICKED: "clicked",
                     WebhookEventType.BOUNCED: "bounced",
-                    WebhookEventType.SOFT_BOUNCED: "bounced",
+                    WebhookEventType.SOFT_BOUNCED: "soft_bounced",
                     WebhookEventType.COMPLAINED: "complained",
                     WebhookEventType.UNSUBSCRIBED: "unsubscribed"
                 }
@@ -208,37 +224,70 @@ class WebhookHandler:
     # =========================================================================
 
     def verify_signature(self, payload: bytes, signature: str) -> bool:
-        """
-        Verify webhook signature
+        """Verify a ZeptoMail producer signature or the v2 legacy HMAC.
 
-        Args:
-            payload: Raw request body
-            signature: Signature from header
-
-        Returns:
-            True if signature is valid
+        ZeptoMail sends ``ts=...;s=...;s-algorithm=HmacSHA256``.  The
+        provider signs the URL-decoded request value (the part after
+        ``data=`` when the body is form encoded) with the webhook
+        authentication key and returns a base64 MAC.  The old BOB Mailer
+        implementation accepted an unsigned request or a raw-body hex HMAC;
+        the latter remains a narrow compatibility path, but never bypasses a
+        missing secret or a missing signature.
         """
-        if not self.secret_key:
-            logger.warning("No webhook secret configured, skipping verification")
-            return True
+        if not self.secret_key or not signature or not isinstance(payload, bytes):
+            return False
 
         try:
-            expected = hmac.new(
-                self.secret_key.encode(),
-                payload,
-                hashlib.sha256
-            ).hexdigest()
+            signature = signature.strip()
+            fields = {}
+            if "ts=" in signature and "s=" in signature:
+                for part in signature.split(";"):
+                    key, separator, value = part.partition("=")
+                    if separator:
+                        fields[key.strip()] = unquote(value.strip())
 
-            return hmac.compare_digest(expected, signature)
-        except Exception as e:
-            logger.error(f"Signature verification error: {e}")
+                timestamp_ms = int(fields.get("ts", "0"))
+                now_ms = int(time.time() * 1000)
+                ttl_ms = max(1, settings.webhook_signature_ttl_seconds) * 1000
+                if timestamp_ms <= 0 or abs(now_ms - timestamp_ms) > ttl_ms:
+                    logger.warning("Webhook signature timestamp is outside the accepted window")
+                    return False
+
+                algorithm = fields.get("s-algorithm", "").lower().replace("-", "")
+                if algorithm != "hmacsha256":
+                    logger.warning("Unsupported webhook signature algorithm")
+                    return False
+
+                decoded_body = unquote(payload.decode("utf-8"))
+                data_to_sign = decoded_body.split("=", 1)[1] if "=" in decoded_body else decoded_body
+                expected = hmac.new(
+                    self.secret_key.encode("utf-8"),
+                    data_to_sign.encode("utf-8"),
+                    hashlib.sha256,
+                ).digest()
+                received = base64.b64decode(fields.get("s", ""), validate=True)
+                return hmac.compare_digest(expected, received)
+
+            # Compatibility for clients that used the pre-v3 raw-body HMAC.
+            candidate = unquote(signature)
+            expected_hex = hmac.new(
+                self.secret_key.encode("utf-8"), payload, hashlib.sha256
+            ).hexdigest()
+            expected_base64 = base64.b64encode(
+                hmac.new(self.secret_key.encode("utf-8"), payload, hashlib.sha256).digest()
+            ).decode("ascii")
+            return hmac.compare_digest(expected_hex, candidate) or hmac.compare_digest(
+                expected_base64, candidate
+            )
+        except (UnicodeDecodeError, ValueError, TypeError, base64.binascii.Error) as exc:
+            logger.warning("Webhook signature verification failed: %s", exc)
             return False
 
     # =========================================================================
     # Event Parsing
     # =========================================================================
 
-    def parse_event(self, payload: Dict[str, Any]) -> Optional[WebhookEvent]:
+    def parse_event(self, payload: dict[str, Any]) -> WebhookEvent | None:
         """
         Parse webhook payload into event object
 
@@ -249,105 +298,152 @@ class WebhookHandler:
             WebhookEvent or None if parsing fails
         """
         try:
-            # ZeptoMail webhook format varies, handle different structures
-            event_data = payload.get('data', payload)
-
-            # Get event type
-            event_type_str = (
-                event_data.get('event') or
-                event_data.get('type') or
-                event_data.get('event_type') or
-                payload.get('event') or
-                'unknown'
-            ).lower()
-
-            event_type = self.EVENT_TYPE_MAP.get(event_type_str)
-            if not event_type:
-                logger.warning(f"Unknown webhook event type: {event_type_str}")
+            if not isinstance(payload, dict):
                 return None
 
-            # Extract common fields
-            recipient = (
-                event_data.get('recipient') or
-                event_data.get('email') or
-                event_data.get('to_email') or
-                event_data.get('address') or
-                ''
+            # ZeptoMail's documented payload nests the email and event details
+            # under event_message/event_data; local tests and other providers
+            # commonly send a flatter event object.  Normalize both shapes.
+            event_data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+            event_message = payload.get("event_message") or event_data.get("event_message") or {}
+            email_info = event_message.get("email_info") if isinstance(event_message, dict) else {}
+            event_details = payload.get("event_data") or event_data.get("event_data") or {}
+            details = event_details.get("details") if isinstance(event_details, dict) else {}
+            if not isinstance(email_info, dict):
+                email_info = {}
+            if not isinstance(details, dict):
+                details = {}
+
+            def first_value(*values):
+                return next((value for value in values if value not in (None, "")), None)
+
+            def normalize_event_name(value: Any) -> str:
+                return str(value or "unknown").strip().lower().replace("-", "_").replace(" ", "_")
+
+            event_name = first_value(
+                payload.get("event_name"), event_data.get("event_name"),
+                event_data.get("event"), event_data.get("type"),
+                event_data.get("event_type"),
+            )
+            event_type_str = normalize_event_name(event_name)
+            event_type = self.EVENT_TYPE_MAP.get(event_type_str)
+            if not event_type:
+                logger.warning("Unknown webhook event type: %s", event_type_str)
+                return None
+
+            def extract_address(value: Any) -> str:
+                if isinstance(value, str):
+                    return value
+                if isinstance(value, dict):
+                    nested = value.get("email_address")
+                    if nested is not None:
+                        return extract_address(nested)
+                    candidate = first_value(value.get("address"), value.get("email"))
+                    return str(candidate) if candidate is not None else ""
+                if isinstance(value, list) and value:
+                    return extract_address(value[0])
+                return ""
+
+            to_data = first_value(email_info.get("to"), event_data.get("to"))
+            if isinstance(to_data, dict):
+                to_data = first_value(to_data.get("email_address"), to_data.get("address"))
+            recipient = extract_address(first_value(
+                event_data.get("recipient"), event_data.get("email"),
+                event_data.get("to_email"), event_data.get("address"),
+                email_info.get("recipient"),
+                to_data,
+                details.get("fblFrom"),
+            ))
+
+            canonical_payload = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+            event_id = str(first_value(
+                payload.get("webhook_request_id"), event_data.get("webhook_request_id"),
+                event_data.get("event_id"), event_data.get("id"),
+                event_data.get("request_id"), payload.get("request_id"),
+            ) or "derived-" + hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest())
+
+            message_id = first_value(
+                event_data.get("message_id"), event_data.get("msg_id"),
+                event_data.get("mail_id"), email_info.get("email_reference"),
+            )
+            request_id = first_value(
+                event_data.get("request_id"), payload.get("request_id"),
+                email_info.get("request_id"),
             )
 
-            # Generate event ID
-            import uuid
-            event_id = (
-                event_data.get('event_id') or
-                event_data.get('id') or
-                str(uuid.uuid4())
+            client_ref = first_value(
+                event_data.get("client_reference"), email_info.get("client_reference"), ""
             )
+            job_id = event_data.get("job_id")
+            campaign_id = event_data.get("campaign_id")
 
-            # Extract references
-            message_id = (
-                event_data.get('message_id') or
-                event_data.get('msg_id') or
-                event_data.get('mail_id')
-            )
-
-            request_id = event_data.get('request_id')
-
-            # Try to extract job_id and campaign_id from client_reference or metadata
-            client_ref = event_data.get('client_reference', '')
-            job_id = event_data.get('job_id')
-            campaign_id = event_data.get('campaign_id')
-
-            # Parse client_reference if structured
-            # Formats supported:
-            #   - "campaign:{campaign_id}:{email}" - from campaign sends
-            #   - "{job_id}" - simple job reference
-            #   - "{job_id}:{campaign_id}" - job with campaign
-            if client_ref and ':' in client_ref:
-                parts = client_ref.split(':')
-                if parts[0] == 'campaign' and len(parts) >= 2:
-                    # Campaign format: campaign:{campaign_id}:{email}
+            # Supported references include campaign:{campaign_id}:{email},
+            # job:{job_id}, and the legacy {job_id}:{campaign_id} form.
+            if client_ref and ":" in str(client_ref):
+                parts = str(client_ref).split(":")
+                if parts[0] == "campaign" and len(parts) >= 2:
                     campaign_id = campaign_id or parts[1]
+                    job_id = job_id or (parts[2] if len(parts) >= 3 and parts[2] else None)
+                elif parts[0] == "job" and len(parts) >= 2:
+                    job_id = job_id or parts[1]
                 elif len(parts) >= 2:
-                    # Legacy format: {job_id}:{campaign_id}
                     job_id = job_id or parts[0]
                     campaign_id = campaign_id or parts[1]
             elif client_ref:
-                # Simple job_id reference
-                job_id = job_id or client_ref
+                job_id = job_id or str(client_ref)
 
+            timestamp = first_value(
+                event_data.get("timestamp"), payload.get("timestamp"),
+                email_info.get("processed_time"), details.get("time"),
+                details.get("modified_time"), event_data.get("processed_time"),
+                utc_iso(),
+            )
             event = WebhookEvent(
                 id=event_id,
                 type=event_type,
-                timestamp=event_data.get('timestamp') or datetime.utcnow().isoformat(),
+                timestamp=str(timestamp),
                 recipient=recipient,
                 message_id=message_id,
                 request_id=request_id,
-                subject=event_data.get('subject'),
+                subject=first_value(event_data.get("subject"), email_info.get("subject")),
                 job_id=job_id,
                 campaign_id=campaign_id,
-                raw_payload=payload
+                raw_payload=payload,
             )
 
-            # Event-specific parsing
             if event_type in [WebhookEventType.OPENED, WebhookEventType.CLICKED]:
-                event.user_agent = event_data.get('user_agent') or event_data.get('ua')
-                event.ip_address = event_data.get('ip') or event_data.get('ip_address')
-
-                geo = event_data.get('geo') or event_data.get('location')
-                if geo:
-                    event.geo_location = geo
+                event.user_agent = first_value(
+                    event_data.get("user_agent"), event_data.get("ua"),
+                    details.get("browser"), details.get("email_client"),
+                )
+                event.ip_address = first_value(
+                    event_data.get("ip"), event_data.get("ip_address"),
+                    details.get("ip"), details.get("ip_address"),
+                )
+                event.geo_location = event_data.get("geo") or event_data.get("location")
 
             if event_type == WebhookEventType.CLICKED:
-                event.url = event_data.get('url') or event_data.get('link')
+                event.url = first_value(event_data.get("url"), event_data.get("link"), details.get("url"))
 
             if event_type in [WebhookEventType.BOUNCED, WebhookEventType.SOFT_BOUNCED]:
-                bounce_data = event_data.get('bounce', {})
-                event.bounce_type = bounce_data.get('type') or event_data.get('bounce_type')
-                event.bounce_code = bounce_data.get('code') or event_data.get('bounce_code')
-                event.bounce_description = bounce_data.get('description') or event_data.get('bounce_description')
+                bounce_data = event_data.get("bounce", {})
+                if not isinstance(bounce_data, dict):
+                    bounce_data = {}
+                event.bounce_type = first_value(
+                    bounce_data.get("type"), event_data.get("bounce_type"),
+                    "soft" if event_type == WebhookEventType.SOFT_BOUNCED else "hard",
+                )
+                event.bounce_code = first_value(bounce_data.get("code"), event_data.get("bounce_code"))
+                event.bounce_description = first_value(
+                    bounce_data.get("description"), event_data.get("bounce_description"),
+                    details.get("diagnostic_message"), details.get("reason"),
+                )
 
             if event_type == WebhookEventType.COMPLAINED:
-                event.complaint_type = event_data.get('complaint_type') or event_data.get('feedback_type')
+                event.complaint_type = first_value(
+                    event_data.get("complaint_type"), event_data.get("feedback_type"),
+                    event_details.get("object") if isinstance(event_details, dict) else None,
+                )
 
             return event
 
@@ -415,26 +511,71 @@ class WebhookHandler:
     # Event Processing
     # =========================================================================
 
-    def handle(self, payload: Dict[str, Any], signature: str = None) -> Dict[str, Any]:
+    def _claim_event(self, event: WebhookEvent) -> bool:
+        """Claim an event exactly once across handler instances/processes."""
+        with self.db.connection() as conn:
+            cursor = conn.execute("""
+                INSERT OR IGNORE INTO webhook_receipts
+                    (event_id, received_at, event_type, recipient)
+                VALUES (?, ?, ?, ?)
+            """, (event.id, utc_iso(), event.type.value, event.recipient))
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def _release_event(self, event_id: str) -> None:
+        """Release a receipt when asynchronous admission fails."""
+        with self.db.connection() as conn:
+            conn.execute("DELETE FROM webhook_receipts WHERE event_id = ?", (event_id,))
+            conn.commit()
+
+    def _signature_is_valid(
+        self,
+        payload: dict[str, Any],
+        signature: str | None,
+        raw_body: bytes | None,
+    ) -> bool:
+        if not settings.webhook_require_signature and not self.secret_key:
+            return True
+        if not signature:
+            return False
+        body = raw_body or json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), default=str
+        ).encode("utf-8")
+        return self.verify_signature(body, signature)
+
+    def handle(
+        self,
+        payload: dict[str, Any],
+        signature: str = None,
+        raw_body: bytes | None = None,
+    ) -> dict[str, Any]:
         """
         Handle incoming webhook
 
         Args:
             payload: Webhook JSON payload
-            signature: Request signature (optional)
+            signature: ZeptoMail ``producer-signature`` header
+            raw_body: Exact HTTP body used for signature verification
 
         Returns:
             Response dict
         """
-        # Verify signature if provided
-        if signature and not self.verify_signature(json.dumps(payload).encode(), signature):
+        if not self._signature_is_valid(payload, signature, raw_body):
             logger.warning("Invalid webhook signature")
-            return {"success": False, "error": "Invalid signature"}
+            return {"success": False, "error": "Invalid signature", "code": "INVALID_SIGNATURE"}
 
         # Parse event
         event = self.parse_event(payload)
         if not event:
             return {"success": False, "error": "Failed to parse event"}
+
+        if not self._claim_event(event):
+            return {
+                "success": True,
+                "duplicate": True,
+                "event_id": event.id,
+                "event_type": event.type.value,
+            }
 
         # Process event
         self._process_event(event)
@@ -456,14 +597,21 @@ class WebhookHandler:
                 except Exception as e:
                     logger.error(f"Callback error for {event.type.value}: {e}")
 
-            self._processed_count += 1
+            with self._stats_lock:
+                self._processed_count += 1
             logger.debug(f"Processed webhook event: {event.type.value} for {event.recipient}")
 
         except Exception as e:
-            self._error_count += 1
+            with self._stats_lock:
+                self._error_count += 1
             logger.error(f"Error processing event: {e}")
 
-    def handle_async(self, payload: Dict[str, Any], signature: str = None):
+    def handle_async(
+        self,
+        payload: dict[str, Any],
+        signature: str = None,
+        raw_body: bytes | None = None,
+    ) -> dict[str, Any]:
         """
         Queue event for async processing
 
@@ -471,16 +619,22 @@ class WebhookHandler:
             payload: Webhook JSON payload
             signature: Request signature
         """
-        if signature and not self.verify_signature(json.dumps(payload).encode(), signature):
+        if not self._signature_is_valid(payload, signature, raw_body):
             logger.warning("Invalid webhook signature")
-            return
+            return {"success": False, "error": "Invalid signature", "code": "INVALID_SIGNATURE"}
 
         event = self.parse_event(payload)
-        if event:
-            try:
-                self._event_queue.put_nowait(event)
-            except queue.Full:
-                logger.warning("Event queue full, dropping event")
+        if not event:
+            return {"success": False, "error": "Failed to parse event"}
+        if not self._claim_event(event):
+            return {"success": True, "duplicate": True, "event_id": event.id}
+        try:
+            self._event_queue.put_nowait(event)
+        except queue.Full:
+            self._release_event(event.id)
+            logger.warning("Event queue full, rejecting webhook event")
+            return {"success": False, "error": "Webhook queue full", "code": "QUEUE_FULL"}
+        return {"success": True, "queued": True, "event_id": event.id}
 
     def start_async_processing(self):
         """Start async event processing thread"""
@@ -518,7 +672,7 @@ class WebhookHandler:
     # Stats
     # =========================================================================
 
-    def get_stats(self) -> Dict[str, Any]:
+    def get_stats(self) -> dict[str, Any]:
         """Get handler statistics"""
         return {
             "processed_count": self._processed_count,
@@ -543,14 +697,22 @@ class WebhookServer:
     For production, use your web framework's routing
     """
 
-    def __init__(self, handler: WebhookHandler, port: int = 8080):
+    def __init__(
+        self,
+        handler: WebhookHandler,
+        host: str = None,
+        port: int = None,
+        max_body_bytes: int = None,
+    ):
         self.handler = handler
-        self.port = port
+        self.host = settings.api_host if host is None else host
+        self.port = settings.api_port if port is None else port
+        self.max_body_bytes = settings.api_max_body_bytes if max_body_bytes is None else max_body_bytes
         self._server = None
 
     def start(self):
         """Start webhook server"""
-        from http.server import HTTPServer, BaseHTTPRequestHandler
+        from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
         import json
 
         handler = self.handler
@@ -558,23 +720,42 @@ class WebhookServer:
         class WebhookHTTPHandler(BaseHTTPRequestHandler):
             def do_POST(self):
                 if self.path == '/webhook':
-                    content_length = int(self.headers.get('Content-Length', 0))
+                    try:
+                        content_length = int(self.headers.get('Content-Length', 0))
+                    except ValueError:
+                        content_length = -1
+                    if content_length < 0 or content_length > self.server.max_body_bytes:
+                        self.send_response(413)
+                        self.end_headers()
+                        return
                     body = self.rfile.read(content_length)
 
                     try:
-                        payload = json.loads(body.decode('utf-8'))
-                        signature = self.headers.get('X-Webhook-Signature', '')
+                        decoded = unquote(body.decode('utf-8'))
+                        if decoded.startswith('data='):
+                            decoded = decoded.split('=', 1)[1]
+                        payload = json.loads(decoded)
+                        signature = self.headers.get('producer-signature') or self.headers.get(
+                            'X-Webhook-Signature', ''
+                        )
 
-                        result = handler.handle(payload, signature)
+                        result = handler.handle(payload, signature, raw_body=body)
 
                         self.send_response(200 if result['success'] else 400)
                         self.send_header('Content-Type', 'application/json')
+                        self.send_header('Content-Length', str(len(json.dumps(result).encode('utf-8'))))
                         self.end_headers()
                         self.wfile.write(json.dumps(result).encode())
                     except Exception as e:
-                        self.send_response(500)
+                        logger.warning("Webhook request rejected: %s", e)
+                        self.send_response(400)
+                        self.send_header('Content-Type', 'application/json')
                         self.end_headers()
-                        self.wfile.write(f"Error: {e}".encode())
+                        self.wfile.write(json.dumps({
+                            "success": False,
+                            "error": "Invalid webhook request",
+                            "code": "INVALID_REQUEST",
+                        }).encode())
                 else:
                     self.send_response(404)
                     self.end_headers()
@@ -582,8 +763,10 @@ class WebhookServer:
             def log_message(self, format, *args):
                 logger.debug(f"Webhook request: {args}")
 
-        self._server = HTTPServer(('0.0.0.0', self.port), WebhookHTTPHandler)
-        logger.info(f"Webhook server started on port {self.port}")
+        self._server = ThreadingHTTPServer((self.host, self.port), WebhookHTTPHandler)
+        self.port = self._server.server_address[1]
+        self._server.max_body_bytes = self.max_body_bytes
+        logger.info("Webhook server started on %s:%s", self.host, self.port)
         self._server.serve_forever()
 
     def stop(self):
@@ -596,7 +779,7 @@ class WebhookServer:
 # Global Instance
 # =============================================================================
 
-_webhook_handler: Optional[WebhookHandler] = None
+_webhook_handler: WebhookHandler | None = None
 
 
 def get_webhook_handler() -> WebhookHandler:

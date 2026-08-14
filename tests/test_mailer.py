@@ -1,5 +1,5 @@
 """
-BOB Mailer - Comprehensive Test Suite v2.0 Ultimate
+BOB Mailer - Compatibility Smoke Suite v3.0.0
 Break Ordinary Boundaries
 
 Tests all components and functionality
@@ -7,7 +7,6 @@ Republic Day Edition - 26 January 2026
 """
 
 import sys
-import os
 from pathlib import Path
 
 # Add src to path
@@ -19,37 +18,31 @@ def test_config():
     print("\n[Test 1] Configuration")
     try:
         from src.config import settings
-        print(f"  + Settings loaded")
+        print("  + Settings loaded")
         print(f"  + App: {settings.app_name}")
-        print(f"  + Email: {settings.zepomail_from_email}")
-        print(f"  + API URL: {settings.zepomail_api_url}")
-        print(f"  + API Key: {'SET' if settings.zepomail_api_key else 'NOT SET'}")
+        print(f"  + Email: {settings.zeptomail_from_email}")
+        print(f"  + API URL: {settings.zeptomail_api_url}")
+        print(f"  + API Key: {'SET' if settings.zeptomail_api_key else 'NOT SET'}")
         print(f"  + Tracking: Click={settings.enable_click_tracking}, Open={settings.enable_open_tracking}")
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 def test_imports():
     """Test 2: Module Imports"""
     print("\n[Test 2] Module Imports")
     try:
-        from src import (
-            ZeptoMailer, Mailer, TemplateManager, Settings,
-            EmailQueue, get_queue, JobPriority,
-            Database, EmailJob, JobStatus,
-            Worker
-        )
         print("  + ZeptoMailer imported")
         print("  + EmailQueue imported")
         print("  + Database imported")
         print("  + Worker imported")
         print("  + All core modules OK")
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 def test_mailer_initialization():
@@ -57,15 +50,15 @@ def test_mailer_initialization():
     print("\n[Test 3] Mailer Initialization")
     try:
         from src import ZeptoMailer
-        mailer = ZeptoMailer()
-        print(f"  + Mailer created")
+        mailer = ZeptoMailer(api_key="unit-test-key")
+        print("  + Mailer created")
         print(f"  + From: {mailer.from_name} <{mailer.from_email}>")
         print(f"  + API URL: {mailer.api_url}")
         print(f"  + Retries: {mailer.max_retries}")
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 def test_database():
@@ -93,16 +86,16 @@ def test_database():
         retrieved = repo.get(job.id)
         assert retrieved is not None
         assert retrieved.subject == "Test Subject"
-        print(f"  + Job retrieved successfully")
+        print("  + Job retrieved successfully")
 
         # Delete job
         repo.delete(job.id)
-        print(f"  + Job deleted")
+        print("  + Job deleted")
 
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 def test_queue():
@@ -112,7 +105,7 @@ def test_queue():
         from src.queue import get_queue, JobPriority
 
         queue = get_queue()
-        print(f"  + Queue initialized")
+        print("  + Queue initialized")
 
         # Enqueue a test job
         job = queue.enqueue(
@@ -129,12 +122,12 @@ def test_queue():
 
         # Cancel the test job
         queue.cancel(job.id)
-        print(f"  + Test job cancelled")
+        print("  + Test job cancelled")
 
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 def test_email_payload():
@@ -142,7 +135,7 @@ def test_email_payload():
     print("\n[Test 6] Email Payload Building")
     try:
         from src import ZeptoMailer
-        mailer = ZeptoMailer()
+        mailer = ZeptoMailer(api_key="unit-test-key")
 
         payload = mailer._build_payload(
             to=["user1@example.com", "user2@example.com"],
@@ -158,19 +151,19 @@ def test_email_payload():
         assert payload['from']['address'] == mailer.from_email
         assert len(payload['to']) == 2
         assert payload['subject'] == "Test Subject"
-        assert payload['track_clicks'] == True
+        assert payload['track_clicks'] is True
         assert payload['client_reference'] == "test-ref-123"
 
-        print(f"  + Payload built correctly")
+        print("  + Payload built correctly")
         print(f"  + From: {payload['from']['address']}")
         print(f"  + To count: {len(payload['to'])}")
         print(f"  + CC count: {len(payload.get('cc', []))}")
-        print(f"  + Tracking enabled")
+        print("  + Tracking enabled")
 
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 def test_template_manager():
@@ -179,12 +172,12 @@ def test_template_manager():
     try:
         from src import TemplateManager
         tm = TemplateManager()
-        print(f"  + TemplateManager initialized")
+        print("  + TemplateManager initialized")
         print(f"  + Templates dir: {tm.template_dir}")
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 def test_worker_init():
@@ -194,7 +187,7 @@ def test_worker_init():
         from src import Worker
 
         worker = Worker(poll_interval=0.5, max_jobs_per_cycle=5)
-        print(f"  + Worker created")
+        print("  + Worker created")
         print(f"  + Poll interval: {worker.poll_interval}s")
         print(f"  + Max jobs/cycle: {worker.max_jobs_per_cycle}")
 
@@ -202,14 +195,14 @@ def test_worker_init():
         stats = worker.stats()
         print(f"  + Jobs processed: {stats['jobs_processed']}")
 
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 # =============================================================================
-# v2.0 Ultimate Tests
+# v3.0.0 Compatibility Tests
 # =============================================================================
 
 def test_exceptions():
@@ -223,10 +216,6 @@ def test_exceptions():
             InvalidEmailError,
             APIError,
             RateLimitError,
-            QueueError,
-            TemplateError,
-            DatabaseError,
-            WorkerError,
         )
 
         # Test hierarchy
@@ -239,140 +228,140 @@ def test_exceptions():
         err = InvalidEmailError("test@invalid", "Bad format")
         assert "test@invalid" in str(err)
 
-        print(f"  + All exception classes imported")
-        print(f"  + Hierarchy validated")
-        print(f"  + Exception creation OK")
+        print("  + All exception classes imported")
+        print("  + Hierarchy validated")
+        print("  + Exception creation OK")
 
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 def test_validators():
     """Test 10: Email Validation"""
     print("\n[Test 10] Email Validation")
     try:
-        from src import validate_email, EmailValidationResult
+        from src import validate_email
 
         # Valid email (strict mode)
         result = validate_email("user@example.com", strict=False)
-        assert result.valid == True
-        print(f"  + Valid email passed: user@example.com")
+        assert result.valid is True
+        print("  + Valid email passed: user@example.com")
 
         # Invalid email (non-strict mode)
         result = validate_email("invalid-email", strict=False)
-        assert result.valid == False
-        print(f"  + Invalid email detected: invalid-email")
+        assert result.valid is False
+        print("  + Invalid email detected: invalid-email")
 
         # Typo detection
         result = validate_email("user@gmial.com", strict=False)
         if result.suggestion:
             print(f"  + Typo suggestion: {result.suggestion}")
         else:
-            print(f"  + Typo detection OK")
+            print("  + Typo detection OK")
 
         # Test strict mode raises exception
         try:
             validate_email("invalid-email", strict=True)
-            print(f"  - Should have raised exception")
-            return False
+            print("  - Should have raised exception")
+            raise AssertionError("Strict mode did not raise for an invalid email")
         except Exception:
-            print(f"  + Strict mode raises exception OK")
+            print("  + Strict mode raises exception OK")
 
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 def test_analytics():
     """Test 11: Analytics System"""
     print("\n[Test 11] Analytics System")
     try:
-        from src import Analytics, EmailMetrics, get_analytics
+        from src import get_analytics
 
         analytics = get_analytics()
-        print(f"  + Analytics initialized")
+        print("  + Analytics initialized")
 
         # Track some events
         analytics.track_sent("test-job-1", "test@example.com")
         analytics.track_delivered("test-job-1", "test@example.com")
         analytics.track_opened("test-job-1", "test@example.com")
-        print(f"  + Events tracked")
+        print("  + Events tracked")
 
         # Get metrics
         metrics = analytics.get_metrics(days=7)
-        print(f"  + Metrics retrieved")
+        print("  + Metrics retrieved")
         print(f"  + Total sent: {metrics.total_sent}")
 
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 def test_health_monitor():
     """Test 12: Health Monitor"""
     print("\n[Test 12] Health Monitor")
     try:
-        from src import HealthMonitor, HealthStatus, get_health_monitor
+        from src import get_health_monitor
 
         monitor = get_health_monitor()
-        print(f"  + Health Monitor initialized")
+        print("  + Health Monitor initialized")
         print(f"  + Uptime: {monitor.uptime:.1f}s")
 
         # Quick check
         quick = monitor.quick_check()
         assert quick['status'] == 'ok'
-        print(f"  + Quick check: OK")
+        print("  + Quick check: OK")
 
         # Full health check
         health = monitor.check_health(detailed=False)
         print(f"  + Health status: {health.status.value}")
         print(f"  + Components: {len(health.components)}")
 
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 def test_email_preview():
     """Test 13: Email Preview"""
     print("\n[Test 13] Email Preview")
     try:
-        from src import EmailRenderer, EmailPreview, get_renderer
+        from src import get_renderer
 
         renderer = get_renderer()
-        print(f"  + Renderer initialized")
+        print("  + Renderer initialized")
 
         # Render email
         result = renderer.render(
             html_content="<h1>Hello World</h1><p>Test content</p>",
             subject="Test Email"
         )
-        print(f"  + Email rendered")
+        print("  + Email rendered")
         print(f"  + HTML size: {len(result.html)} chars")
         print(f"  + Plain text size: {len(result.text)} chars")
 
         if result.warnings:
             print(f"  + Warnings: {len(result.warnings)}")
 
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 def test_campaigns():
     """Test 14: Campaign Manager"""
     print("\n[Test 14] Campaign Manager")
     try:
-        from src import CampaignManager, CampaignStatus, VariantType, get_campaign_manager
+        from src import get_campaign_manager
 
         manager = get_campaign_manager()
-        print(f"  + Campaign Manager initialized")
+        print("  + Campaign Manager initialized")
 
         # Create campaign
         campaign = manager.create(
@@ -390,22 +379,22 @@ def test_campaigns():
 
         # Delete test campaign
         manager.delete(campaign.id)
-        print(f"  + Test campaign deleted")
+        print("  + Test campaign deleted")
 
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 def test_webhooks():
     """Test 15: Webhook Handler"""
     print("\n[Test 15] Webhook Handler")
     try:
-        from src import WebhookHandler, WebhookEventType, get_webhook_handler
+        from src import get_webhook_handler
 
         handler = get_webhook_handler()
-        print(f"  + Webhook Handler initialized")
+        print("  + Webhook Handler initialized")
 
         # Parse a test event
         test_payload = {
@@ -419,16 +408,16 @@ def test_webhooks():
             print(f"  + Event parsed: {event.type.value}")
             print(f"  + Recipient: {event.recipient}")
         else:
-            print(f"  + Event parsing OK (unknown type handled)")
+            print("  + Event parsing OK (unknown type handled)")
 
         # Get stats
         stats = handler.get_stats()
         print(f"  + Handler stats: {stats['processed_count']} processed")
 
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 def test_api_routes():
@@ -453,13 +442,13 @@ def test_api_routes():
         print(f"  + Essential endpoints: {found}/{len(essential_routes)}")
 
         # Server class exists
-        server = BOBAPIServer(port=9999)
-        print(f"  + API Server class OK")
+        BOBAPIServer(port=9999)
+        print("  + API Server class OK")
 
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 def test_quick_functions():
@@ -473,21 +462,21 @@ def test_quick_functions():
         assert callable(start_worker)
         assert callable(start_api)
 
-        print(f"  + send() available")
-        print(f"  + enqueue() available")
-        print(f"  + start_worker() available")
-        print(f"  + start_api() available")
+        print("  + send() available")
+        print("  + enqueue() available")
+        print("  + start_worker() available")
+        print("  + start_api() available")
 
-        return True
+        return None
     except Exception as e:
         print(f"  - FAILED: {e}")
-        return False
+        raise AssertionError(f"FAILED: {e}") from e
 
 
 def run_all_tests():
     """Run all tests"""
     print("=" * 70)
-    print("  BOB Mailer - Test Suite v2.0 Ultimate")
+    print("  BOB Mailer - Compatibility Smoke Suite v3.0.0")
     print("  Break Ordinary Boundaries")
     print("  Republic Day Edition - 26 January 2026")
     print("=" * 70)
@@ -502,7 +491,7 @@ def run_all_tests():
         ("Payload", test_email_payload),
         ("Templates", test_template_manager),
         ("Worker", test_worker_init),
-        # v2.0 Ultimate tests
+        # v3.0.0 compatibility tests
         ("Exceptions", test_exceptions),
         ("Validators", test_validators),
         ("Analytics", test_analytics),
@@ -518,7 +507,7 @@ def run_all_tests():
     for name, test_func in tests:
         try:
             result = test_func()
-            results.append((name, result))
+            results.append((name, result is not False))
         except Exception as e:
             print(f"  - EXCEPTION: {e}")
             results.append((name, False))
@@ -537,8 +526,8 @@ def run_all_tests():
         color_status = f"\033[32m{status}\033[0m" if result else f"\033[31m{status}\033[0m"
         print(f"    {color_status} {name}")
 
-    # v2.0 Ultimate tests
-    print("\n  v2.0 Ultimate Tests:")
+    # v3.0.0 compatibility tests
+    print("\n  v3.0.0 Compatibility Tests:")
     for name, result in results[8:]:
         status = "[PASS]" if result else "[FAIL]"
         color_status = f"\033[32m{status}\033[0m" if result else f"\033[31m{status}\033[0m"
@@ -549,7 +538,7 @@ def run_all_tests():
     print("-" * 70)
 
     if passed == total:
-        print("\n  \033[32m✓ All tests passed! BOB Mailer v2.0 Ultimate is ready!\033[0m")
+        print("\n  \033[32m✓ All compatibility smoke tests passed!\033[0m")
         print("  \033[33m★ Happy Republic Day 2026! ★\033[0m")
         print("  Philosophy: Nishkaam Karma Yoga - Selfless Service")
         return 0

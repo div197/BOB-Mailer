@@ -6,8 +6,7 @@ Email and input validation with RFC compliance
 """
 
 import re
-import html
-from typing import List, Dict, Any, Optional, Tuple
+from typing import Any
 from dataclasses import dataclass
 import logging
 
@@ -66,8 +65,8 @@ class EmailValidationResult:
     normalized: str
     local_part: str
     domain: str
-    warnings: List[str]
-    suggestion: Optional[str] = None
+    warnings: list[str]
+    suggestion: str | None = None
 
     def __bool__(self) -> bool:
         return self.valid
@@ -163,10 +162,10 @@ def validate_email(email: str, strict: bool = True) -> EmailValidationResult:
 
 
 def validate_email_list(
-    emails: List[str],
+    emails: list[str],
     allow_empty: bool = False,
     max_recipients: int = 50
-) -> Tuple[List[str], List[Dict[str, Any]]]:
+) -> tuple[list[str], list[dict[str, Any]]]:
     """
     Validate list of email addresses
 
@@ -331,7 +330,7 @@ def validate_attachment(
     filename: str,
     content: bytes = None,
     content_type: str = None
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Validate email attachment
 
@@ -382,18 +381,18 @@ def validate_attachment(
 class EmailValidation:
     """Complete email validation result"""
     valid: bool
-    errors: List[str]
-    warnings: List[str]
-    sanitized: Dict[str, Any]
+    errors: list[str]
+    warnings: list[str]
+    sanitized: dict[str, Any]
 
 
 def validate_email_payload(
-    to: List[str] | str,
+    to: list[str] | str,
     subject: str,
     html: str,
-    cc: List[str] = None,
-    bcc: List[str] = None,
-    attachments: List[Dict] = None,
+    cc: list[str] = None,
+    bcc: list[str] = None,
+    attachments: list[dict] = None,
     strict: bool = True
 ) -> EmailValidation:
     """
@@ -484,7 +483,10 @@ def validate_email_payload(
                     att.get('content'),
                     att.get('content_type')
                 )
-                sanitized['attachments'].append(att)
+                sanitized_attachment = dict(att)
+                sanitized_attachment['filename'] = validated['filename']
+                sanitized_attachment['content_type'] = validated['content_type']
+                sanitized['attachments'].append(sanitized_attachment)
             except AttachmentError as e:
                 warnings.append(str(e))
 

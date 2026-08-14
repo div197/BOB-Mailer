@@ -9,13 +9,14 @@ import time
 import signal
 import threading
 import logging
-from typing import Optional, Callable
+import uuid
+from collections.abc import Callable
 from datetime import datetime
 
-from .config import settings
-from .sender import ZeptoMailer
+from .providers import EmailProvider, get_provider
 from .queue import get_queue, EmailQueue
-from .database import EmailJob, JobStatus
+from .database import EmailJob
+from .time_utils import utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -42,8 +43,8 @@ class Worker:
 
     def __init__(
         self,
-        queue: Optional[EmailQueue] = None,
-        mailer: Optional[ZeptoMailer] = None,
+        queue: EmailQueue | None = None,
+        mailer: EmailProvider | None = None,
         poll_interval: float = 1.0,
         max_jobs_per_cycle: int = 10
     ):
@@ -52,7 +53,7 @@ class Worker:
 
         Args:
             queue: Email queue (uses global if None)
-            mailer: ZeptoMailer instance (creates new if None)
+            mailer: EmailProvider instance (creates the configured provider if None)
             poll_interval: Seconds between queue checks
             max_jobs_per_cycle: Max jobs to process per cycle
         """
@@ -60,16 +61,17 @@ class Worker:
         self.mailer = mailer
         self.poll_interval = poll_interval
         self.max_jobs_per_cycle = max_jobs_per_cycle
+        self.worker_id = f"worker-{uuid.uuid4()}"
 
         self._running = False
-        self._thread: Optional[threading.Thread] = None
+        self._thread: threading.Thread | None = None
         self._jobs_processed = 0
         self._jobs_failed = 0
-        self._start_time: Optional[datetime] = None
+        self._start_time: datetime | None = None
 
         # Callbacks
-        self._on_job_complete: Optional[Callable] = None
-        self._on_job_error: Optional[Callable] = None
+        self._on_job_complete: Callable | None = None
+        self._on_job_error: Callable | None = None
 
     def start(self):
         """
@@ -79,11 +81,11 @@ class Worker:
         """
         self._setup_signals()
         self._running = True
-        self._start_time = datetime.utcnow()
+        self._start_time = utc_now()
 
         # Lazy init mailer
         if self.mailer is None:
-            self.mailer = ZeptoMailer()
+            self.mailer = get_provider()
 
         logger.info("BOB Worker started - Break Ordinary Boundaries")
         logger.info(f"Poll interval: {self.poll_interval}s, Max jobs/cycle: {self.max_jobs_per_cycle}")
@@ -123,7 +125,7 @@ class Worker:
         """Get worker statistics"""
         uptime = None
         if self._start_time:
-            uptime = (datetime.utcnow() - self._start_time).total_seconds()
+            uptime = (utc_now() - self._start_time).total_seconds()
 
         return {
             "running": self._running,
@@ -144,6 +146,11 @@ class Worker:
 
     def _setup_signals(self):
         """Setup signal handlers for graceful shutdown"""
+        # Python only permits signal handler installation in the main thread.
+        # Background workers must still be stoppable through stop().
+        if threading.current_thread() is not threading.main_thread():
+            return
+
         def handle_signal(signum, frame):
             logger.info(f"Signal {signum} received, stopping...")
             self._running = False
@@ -159,7 +166,7 @@ class Worker:
 
                 # Process jobs up to max per cycle
                 while jobs_this_cycle < self.max_jobs_per_cycle:
-                    job = self.queue.dequeue()
+                    job = self.queue.dequeue(worker_id=self.worker_id)
 
                     if job is None:
                         break  # Queue empty or rate limited
@@ -240,6 +247,16 @@ class Worker:
             if result['success']:
                 self.queue.complete(job, result=result, request_id=result.get('request_id'))
                 self._jobs_processed += 1
+
+                # Provider webhooks are not guaranteed to include a sent
+                # event, so record the accepted send locally as well.
+                try:
+                    from .analytics import get_analytics
+                    analytics = get_analytics()
+                    for recipient in recipients:
+                        analytics.track_sent(job.id, recipient)
+                except Exception as analytics_error:
+                    logger.warning(f"Analytics tracking failed for {job.id[:8]}: {analytics_error}")
 
                 if self._on_job_complete:
                     self._on_job_complete(job, result)

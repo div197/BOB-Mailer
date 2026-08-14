@@ -13,12 +13,13 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta
-from typing import Dict, Any, List, Optional, TypeVar, Generic
+from typing import Any, TypeVar
 from enum import Enum
 from pathlib import Path
 import logging
 
 from .config import settings
+from .time_utils import is_due, parse_datetime, utc_iso, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,8 @@ class JobStatus(Enum):
     PENDING = "pending"
     SCHEDULED = "scheduled"
     PROCESSING = "processing"
+    SUBMITTED = "submitted"
+    # Legacy v2 terminal value retained so old rows remain readable.
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -55,31 +58,31 @@ class EmailJob:
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
     # Recipients
-    to: List[str] = field(default_factory=list)
-    cc: Optional[List[str]] = None
-    bcc: Optional[List[str]] = None
+    to: list[str] = field(default_factory=list)
+    cc: list[str] | None = None
+    bcc: list[str] | None = None
 
     # Content
     subject: str = ""
     html: str = ""
-    text: Optional[str] = None
+    text: str | None = None
 
     # Sender override
-    from_email: Optional[str] = None
-    from_name: Optional[str] = None
-    reply_to: Optional[str] = None
+    from_email: str | None = None
+    from_name: str | None = None
+    reply_to: str | None = None
 
     # Template support
-    template: Optional[str] = None
-    template_data: Optional[Dict] = None
+    template: str | None = None
+    template_data: dict | None = None
 
     # Attachments
-    attachments: Optional[List[Dict]] = None
+    attachments: list[dict] | None = None
 
     # Tracking
     track_clicks: bool = True
     track_opens: bool = True
-    client_reference: Optional[str] = None
+    client_reference: str | None = None
 
     # Job control
     priority: int = JobPriority.NORMAL.value
@@ -88,22 +91,27 @@ class EmailJob:
     max_retries: int = 3
 
     # Timestamps
-    created_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
-    scheduled_at: Optional[str] = None
-    started_at: Optional[str] = None
-    completed_at: Optional[str] = None
+    created_at: str = field(default_factory=utc_iso)
+    scheduled_at: str | None = None
+    started_at: str | None = None
+    submitted_at: str | None = None
+    completed_at: str | None = None
+
+    # Worker lease fields prevent two workers from sending the same job.
+    worker_id: str | None = None
+    lease_until: str | None = None
 
     # Results
-    result: Optional[Dict] = None
-    error: Optional[str] = None
-    request_id: Optional[str] = None
+    result: dict | None = None
+    error: str | None = None
+    request_id: str | None = None
 
     # Metadata
-    tags: Optional[List[str]] = None
-    metadata: Optional[Dict] = None
-    batch_id: Optional[str] = None
+    tags: list[str] | None = None
+    metadata: dict | None = None
+    batch_id: str | None = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize to dictionary"""
         data = asdict(self)
         # Convert lists/dicts to JSON strings for storage
@@ -113,7 +121,7 @@ class EmailJob:
         return data
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> 'EmailJob':
+    def from_dict(cls, data: dict[str, Any]) -> EmailJob:
         """Deserialize from dictionary"""
         # Convert JSON strings back to objects
         for key in ['to', 'cc', 'bcc', 'attachments', 'template_data', 'result', 'tags', 'metadata']:
@@ -128,9 +136,7 @@ class EmailJob:
         """Check if job is ready for processing"""
         if self.status not in [JobStatus.PENDING.value, JobStatus.SCHEDULED.value]:
             return False
-        if self.scheduled_at:
-            return datetime.fromisoformat(self.scheduled_at) <= datetime.utcnow()
-        return True
+        return is_due(self.scheduled_at)
 
 
 @dataclass
@@ -142,18 +148,18 @@ class EmailEvent:
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     job_id: str = ""
     event_type: str = ""  # sent, delivered, opened, clicked, bounced, complained
-    timestamp: str = field(default_factory=lambda: datetime.utcnow().isoformat())
-    recipient: Optional[str] = None
-    metadata: Optional[Dict] = None
+    timestamp: str = field(default_factory=utc_iso)
+    recipient: str | None = None
+    metadata: dict | None = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         if data.get('metadata'):
             data['metadata'] = json.dumps(data['metadata'])
         return data
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> 'EmailEvent':
+    def from_dict(cls, data: dict[str, Any]) -> EmailEvent:
         if data.get('metadata') and isinstance(data['metadata'], str):
             data['metadata'] = json.loads(data['metadata'])
         return cls(**data)
@@ -192,13 +198,16 @@ class Database:
         created_at TEXT NOT NULL,
         scheduled_at TEXT,
         started_at TEXT,
+        submitted_at TEXT,
         completed_at TEXT,
         result TEXT,
         error TEXT,
         request_id TEXT,
         tags TEXT,
         metadata TEXT,
-        batch_id TEXT
+        batch_id TEXT,
+        worker_id TEXT,
+        lease_until TEXT
     );
 
     -- Indexes for performance
@@ -243,6 +252,22 @@ class Database:
         count INTEGER DEFAULT 0,
         window_start TEXT NOT NULL
     );
+
+    -- Webhook receipt ledger for idempotent event processing
+    CREATE TABLE IF NOT EXISTS webhook_receipts (
+        event_id TEXT PRIMARY KEY,
+        received_at TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        recipient TEXT
+    );
+
+    -- Suppression list used by the worker before delivery
+    CREATE TABLE IF NOT EXISTS email_suppressions (
+        email TEXT PRIMARY KEY,
+        reason TEXT NOT NULL,
+        source TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
     """
 
     def __init__(self, db_path: str = None):
@@ -253,6 +278,8 @@ class Database:
             db_path: Path to SQLite database file
         """
         self.db_path = db_path or settings.database_url.replace('sqlite:///', '')
+        db_parent = Path(self.db_path).expanduser().resolve().parent
+        db_parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._init_db()
         logger.info(f"BOB Database initialized: {self.db_path}")
@@ -261,7 +288,25 @@ class Database:
         """Initialize database schema"""
         with self.connection() as conn:
             conn.executescript(self.SCHEMA)
+            self._ensure_columns(conn)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_lease ON email_jobs(lease_until)")
             conn.commit()
+
+    @staticmethod
+    def _ensure_columns(conn: sqlite3.Connection):
+        """Add v3 columns when opening a database created by v2."""
+
+        existing = {
+            row['name']
+            for row in conn.execute("PRAGMA table_info(email_jobs)").fetchall()
+        }
+        for name, definition in (
+            ('worker_id', 'TEXT'),
+            ('lease_until', 'TEXT'),
+            ('submitted_at', 'TEXT'),
+        ):
+            if name not in existing:
+                conn.execute(f"ALTER TABLE email_jobs ADD COLUMN {name} {definition}")
 
     @contextmanager
     def connection(self):
@@ -273,13 +318,15 @@ class Database:
                 timeout=30.0
             )
             self._local.connection.row_factory = sqlite3.Row
+            self._local.connection.execute("PRAGMA foreign_keys = ON")
+            self._local.connection.execute("PRAGMA busy_timeout = 30000")
             # Enable WAL mode for better concurrency
             self._local.connection.execute("PRAGMA journal_mode=WAL")
             self._local.connection.execute("PRAGMA synchronous=NORMAL")
 
         try:
             yield self._local.connection
-        except Exception as e:
+        except Exception:
             self._local.connection.rollback()
             raise
 
@@ -310,15 +357,17 @@ class JobRepository:
                     from_email, from_name, reply_to, template, template_data,
                     attachments, track_clicks, track_opens, client_reference,
                     priority, status, retries, max_retries, created_at,
-                    scheduled_at, started_at, completed_at, result, error,
+                    scheduled_at, started_at, submitted_at, completed_at, result, error,
                     request_id, tags, metadata, batch_id
+                    , worker_id, lease_until
                 ) VALUES (
                     :id, :to, :cc, :bcc, :subject, :html, :text,
                     :from_email, :from_name, :reply_to, :template, :template_data,
                     :attachments, :track_clicks, :track_opens, :client_reference,
                     :priority, :status, :retries, :max_retries, :created_at,
-                    :scheduled_at, :started_at, :completed_at, :result, :error,
-                    :request_id, :tags, :metadata, :batch_id
+                    :scheduled_at, :started_at, :submitted_at, :completed_at, :result, :error,
+                    :request_id, :tags, :metadata, :batch_id,
+                    :worker_id, :lease_until
                 )
             """, data)
             conn.commit()
@@ -326,7 +375,7 @@ class JobRepository:
         logger.debug(f"Created job {job.id[:8]}")
         return job
 
-    def get(self, job_id: str) -> Optional[EmailJob]:
+    def get(self, job_id: str) -> EmailJob | None:
         """Get job by ID"""
         with self.db.connection() as conn:
             row = conn.execute(
@@ -356,13 +405,120 @@ class JobRepository:
                     client_reference = :client_reference, priority = :priority,
                     status = :status, retries = :retries, max_retries = :max_retries,
                     scheduled_at = :scheduled_at, started_at = :started_at,
+                    submitted_at = :submitted_at,
                     completed_at = :completed_at, result = :result, error = :error,
                     request_id = :request_id, tags = :tags, metadata = :metadata,
-                    batch_id = :batch_id
+                    batch_id = :batch_id, worker_id = :worker_id,
+                    lease_until = :lease_until
                 WHERE id = :id
             """, data)
             conn.commit()
             return cursor.rowcount > 0
+
+    def count_active(self) -> int:
+        """Count jobs occupying queue capacity."""
+
+        with self.db.connection() as conn:
+            row = conn.execute("""
+                SELECT COUNT(*) AS count FROM email_jobs
+                WHERE status IN ('pending', 'scheduled', 'processing', 'retrying')
+            """).fetchone()
+            return int(row['count']) if row else 0
+
+    def has_ready(self) -> bool:
+        """Return whether at least one due job is available."""
+
+        now = utc_iso()
+        with self.db.connection() as conn:
+            row = conn.execute("""
+                SELECT 1 FROM email_jobs
+                WHERE status IN ('pending', 'scheduled')
+                AND (scheduled_at IS NULL OR scheduled_at <= ?)
+                LIMIT 1
+            """, (now,)).fetchone()
+            return row is not None
+
+    def claim_next_pending(
+        self,
+        worker_id: str,
+        lease_seconds: int = 300
+    ) -> EmailJob | None:
+        """Atomically claim the next due job for one worker.
+
+        The previous implementation selected a job and updated it in separate
+        statements.  Two workers could therefore send the same email.  The
+        immediate transaction below serializes the claim itself while keeping
+        the actual provider call outside the transaction.
+        """
+
+        now = utc_now()
+        now_iso = utc_iso(now)
+        lease_iso = utc_iso(now + timedelta(seconds=max(1, lease_seconds)))
+
+        with self.db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("""
+                SELECT * FROM email_jobs
+                WHERE status IN ('pending', 'scheduled')
+                AND (scheduled_at IS NULL OR scheduled_at <= ?)
+                ORDER BY priority ASC, created_at ASC
+                LIMIT 1
+            """, (now_iso,)).fetchone()
+
+            if not row:
+                conn.commit()
+                return None
+
+            cursor = conn.execute("""
+                UPDATE email_jobs
+                SET status = 'processing', started_at = ?,
+                    worker_id = ?, lease_until = ?
+                WHERE id = ? AND status IN ('pending', 'scheduled')
+            """, (now_iso, worker_id, lease_iso, row['id']))
+
+            if cursor.rowcount != 1:
+                conn.rollback()
+                return None
+
+            data = dict(row)
+            data['to'] = data.pop('to_recipients')
+            data['status'] = JobStatus.PROCESSING.value
+            data['started_at'] = now_iso
+            data['worker_id'] = worker_id
+            data['lease_until'] = lease_iso
+            conn.commit()
+            return EmailJob.from_dict(data)
+
+    def recover_stale_jobs(self, stale_before: datetime) -> int:
+        """Return expired processing jobs to the pending state."""
+
+        cutoff = utc_iso(stale_before)
+        with self.db.connection() as conn:
+            cursor = conn.execute("""
+                UPDATE email_jobs
+                SET status = 'pending', started_at = NULL,
+                    worker_id = NULL, lease_until = NULL
+                WHERE status = 'processing'
+                AND (
+                    (lease_until IS NOT NULL AND lease_until < ?)
+                    OR (lease_until IS NULL AND started_at < ?)
+                )
+            """, (cutoff, cutoff))
+            conn.commit()
+            return cursor.rowcount
+
+    def release_claim(self, job_id: str, worker_id: str) -> bool:
+        """Return a just-claimed job to pending when admission is rejected."""
+
+        with self.db.connection() as conn:
+            cursor = conn.execute("""
+                UPDATE email_jobs
+                SET status = 'pending', started_at = NULL,
+                    worker_id = NULL, lease_until = NULL
+                WHERE id = ? AND status = 'processing' AND worker_id = ?
+            """, (job_id, worker_id))
+            conn.commit()
+            return cursor.rowcount == 1
 
     def delete(self, job_id: str) -> bool:
         """Delete job"""
@@ -374,12 +530,12 @@ class JobRepository:
             conn.commit()
             return cursor.rowcount > 0
 
-    def get_next_pending(self) -> Optional[EmailJob]:
+    def get_next_pending(self) -> EmailJob | None:
         """
         Get next job ready for processing
         Ordered by priority (lower first), then created_at
         """
-        now = datetime.utcnow().isoformat()
+        now = utc_iso()
 
         with self.db.connection() as conn:
             row = conn.execute("""
@@ -401,7 +557,7 @@ class JobRepository:
         status: str,
         limit: int = 100,
         offset: int = 0
-    ) -> List[EmailJob]:
+    ) -> list[EmailJob]:
         """Get jobs by status"""
         with self.db.connection() as conn:
             rows = conn.execute("""
@@ -418,7 +574,7 @@ class JobRepository:
                 jobs.append(EmailJob.from_dict(data))
             return jobs
 
-    def get_by_batch(self, batch_id: str) -> List[EmailJob]:
+    def get_by_batch(self, batch_id: str) -> list[EmailJob]:
         """Get all jobs in a batch"""
         with self.db.connection() as conn:
             rows = conn.execute("""
@@ -434,7 +590,7 @@ class JobRepository:
                 jobs.append(EmailJob.from_dict(data))
             return jobs
 
-    def count_by_status(self) -> Dict[str, int]:
+    def count_by_status(self) -> dict[str, int]:
         """Count jobs by status"""
         with self.db.connection() as conn:
             rows = conn.execute("""
@@ -445,14 +601,14 @@ class JobRepository:
 
             return {row['status']: row['count'] for row in rows}
 
-    def get_statistics(self) -> Dict[str, Any]:
+    def get_statistics(self) -> dict[str, Any]:
         """Get comprehensive statistics"""
         with self.db.connection() as conn:
             # Overall counts
             status_counts = self.count_by_status()
 
             # Today's counts
-            today = datetime.utcnow().date().isoformat()
+            today = utc_now().date().isoformat()
             today_row = conn.execute("""
                 SELECT COUNT(*) as count FROM email_jobs
                 WHERE DATE(created_at) = ?
@@ -461,7 +617,7 @@ class JobRepository:
             # Recent performance
             recent_completed = conn.execute("""
                 SELECT COUNT(*) as count FROM email_jobs
-                WHERE status = 'completed'
+                WHERE status IN ('submitted', 'completed')
                 AND completed_at >= datetime('now', '-1 hour')
             """).fetchone()
 
@@ -474,12 +630,12 @@ class JobRepository:
 
     def cleanup_old_jobs(self, days: int = 30) -> int:
         """Delete completed/failed jobs older than N days"""
-        cutoff = (datetime.utcnow() - timedelta(days=days)).isoformat()
+        cutoff = utc_iso(utc_now() - timedelta(days=days))
 
         with self.db.connection() as conn:
             cursor = conn.execute("""
                 DELETE FROM email_jobs
-                WHERE status IN ('completed', 'failed', 'cancelled')
+                WHERE status IN ('submitted', 'completed', 'failed', 'cancelled')
                 AND created_at < ?
             """, (cutoff,))
             conn.commit()
@@ -505,7 +661,7 @@ class EventRepository:
 
         return event
 
-    def get_by_job(self, job_id: str) -> List[EmailEvent]:
+    def get_by_job(self, job_id: str) -> list[EmailEvent]:
         """Get all events for a job"""
         with self.db.connection() as conn:
             rows = conn.execute("""
@@ -538,18 +694,34 @@ class RateLimiter:
         Returns:
             True if operation allowed, False if rate limited
         """
-        now = datetime.utcnow()
-        window_key = f"{window}:{now.strftime('%Y%m%d%H%M') if window == 'minute' else now.strftime('%Y%m%d%H')}"
+        if limit <= 0:
+            return False
+
+        window_sizes = {
+            'second': 1,
+            'minute': 60,
+            'hour': 3600,
+            'day': 86400,
+        }
+        if window not in window_sizes:
+            raise ValueError(f"Unknown rate-limit window: {window}")
+
+        now = utc_now()
+        window_seconds = window_sizes[window]
+        bucket = int(now.timestamp()) // window_seconds
+        window_key = f"{window}:{bucket}"
+        bucket_start = datetime.fromtimestamp(bucket * window_seconds, tz=now.tzinfo)
 
         with self.db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("""
                 SELECT count, window_start FROM rate_limits
                 WHERE window_key = ?
             """, (window_key,)).fetchone()
 
             if row:
-                window_start = datetime.fromisoformat(row['window_start'])
-                if (now - window_start).total_seconds() > window_seconds:
+                window_start = parse_datetime(row['window_start'])
+                if window_start is None or (now - window_start).total_seconds() >= window_seconds:
                     # Window expired, reset
                     conn.execute("""
                         UPDATE rate_limits
@@ -569,18 +741,19 @@ class RateLimiter:
                     return True
                 else:
                     # Rate limited
+                    conn.rollback()
                     return False
             else:
                 # New window
                 conn.execute("""
                     INSERT INTO rate_limits (window_key, count, window_start)
                     VALUES (?, 1, ?)
-                """, (window_key, now.isoformat()))
+                """, (window_key, utc_iso(bucket_start)))
                 conn.commit()
                 return True
 
     def is_allowed(self) -> bool:
-        """Check all rate limits"""
+        """Atomically reserve one token across every configured time window."""
         if not settings.rate_limit_enabled:
             return True
 
@@ -588,18 +761,92 @@ class RateLimiter:
             ('second', settings.rate_limit_per_second, 1),
             ('minute', settings.rate_limit_per_minute, 60),
             ('hour', settings.rate_limit_per_hour, 3600),
+            ('day', settings.rate_limit_per_day, 86400),
         ]
 
-        for window, limit, seconds in checks:
-            if not self.check_limit(window, limit, seconds):
-                logger.warning(f"Rate limited: {window} limit ({limit}) exceeded")
-                return False
+        if any(limit <= 0 for _, limit, _ in checks):
+            return False
 
-        return True
+        now = utc_now()
+        buckets = [
+            (
+                window,
+                limit,
+                seconds,
+                f"{window}:{int(now.timestamp()) // seconds}",
+            )
+            for window, limit, seconds in checks
+        ]
+
+        with self.db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = {
+                item[0]: conn.execute(
+                    "SELECT count, window_start FROM rate_limits WHERE window_key = ?",
+                    (item[3],),
+                ).fetchone()
+                for item in buckets
+            }
+
+            for window, limit, seconds, _window_key in buckets:
+                row = rows[window]
+                if not row:
+                    continue
+                window_start = parse_datetime(row['window_start'])
+                if (
+                    window_start is not None
+                    and (now - window_start).total_seconds() < seconds
+                    and row['count'] >= limit
+                ):
+                    conn.rollback()
+                    logger.warning("Rate limited: %s limit (%s) exceeded", window, limit)
+                    return False
+
+            for window, _, seconds, window_key in buckets:
+                row = rows[window]
+                if row:
+                    window_start = parse_datetime(row['window_start'])
+                    if window_start is None or (now - window_start).total_seconds() >= seconds:
+                        conn.execute(
+                            "UPDATE rate_limits SET count = 1, window_start = ? WHERE window_key = ?",
+                            (now.isoformat(), window_key),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE rate_limits SET count = count + 1 WHERE window_key = ?",
+                            (window_key,),
+                        )
+                else:
+                    conn.execute(
+                        "INSERT INTO rate_limits (window_key, count, window_start) VALUES (?, 1, ?)",
+                        (window_key, utc_iso()),
+                    )
+            conn.commit()
+            return True
+
+    def peek(self, window: str, limit: int) -> bool:
+        """Check a window without consuming a token (used by health checks)."""
+
+        if not settings.rate_limit_enabled:
+            return True
+        if limit <= 0:
+            return False
+        window_sizes = {'second': 1, 'minute': 60, 'hour': 3600, 'day': 86400}
+        if window not in window_sizes:
+            raise ValueError(f"Unknown rate-limit window: {window}")
+        seconds = window_sizes[window]
+        bucket = int(utc_now().timestamp()) // seconds
+        window_key = f"{window}:{bucket}"
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT count FROM rate_limits WHERE window_key = ?",
+                (window_key,)
+            ).fetchone()
+            return not row or row['count'] < limit
 
 
 # Global database instance
-_db: Optional[Database] = None
+_db: Database | None = None
 
 
 def get_database() -> Database:

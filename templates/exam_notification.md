@@ -5,9 +5,9 @@ Dear {{student_name}},
 ## {{notification_type}}
 
 **Exam:** {{exam_name}}
-{{#if important_date}}
+{% if important_date|default(false) %}
 **Important Date:** {{important_date}}
-{{/if important_date}}
+{% endif %}
 
 ### Details
 

@@ -6,9 +6,7 @@ Dedicated to: Surendra Singh Chouhan
 Philosophy: Nishkaam Karma Yoga (Selfless Service)
 """
 
-import os
-from typing import Optional, List
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -29,29 +27,40 @@ class Settings(BaseSettings):
     # ===========================================
     # ZEPTOMAIL CONFIGURATION (Primary Provider)
     # ===========================================
-    zepomail_api_key: str = Field(
+    email_provider: str = Field(
+        default="zeptomail",
+        description="Registered provider adapter name"
+    )
+    zeptomail_api_key: str = Field(
         default="",
-        description="ZeptoMail Send Mail Token (Zoho-enczapikey)"
+        description="ZeptoMail Send Mail Token (Zoho-enczapikey)",
+        validation_alias=AliasChoices("ZEPTOMAIL_API_KEY", "ZEPOMAIL_API_KEY"),
+        repr=False
     )
-    zepomail_from_email: str = Field(
+    zeptomail_from_email: str = Field(
         default="noreply@example.com",
-        description="Verified sender email address"
+        description="Verified sender email address",
+        validation_alias=AliasChoices("ZEPTOMAIL_FROM_EMAIL", "ZEPOMAIL_FROM_EMAIL"),
     )
-    zepomail_from_name: str = Field(
+    zeptomail_from_name: str = Field(
         default="BOB Mailer",
-        description="Sender display name"
+        description="Sender display name",
+        validation_alias=AliasChoices("ZEPTOMAIL_FROM_NAME", "ZEPOMAIL_FROM_NAME"),
     )
-    zepomail_api_url: str = Field(
+    zeptomail_api_url: str = Field(
         default="https://api.zeptomail.in/v1.1/email",
-        description="ZeptoMail API endpoint (India: .in, US: .com)"
+        description="ZeptoMail API endpoint (India: .in, US: .com)",
+        validation_alias=AliasChoices("ZEPTOMAIL_API_URL", "ZEPOMAIL_API_URL"),
     )
-    zepomail_batch_url: str = Field(
+    zeptomail_batch_url: str = Field(
         default="https://api.zeptomail.in/v1.1/email/batch",
-        description="ZeptoMail Batch API endpoint"
+        description="ZeptoMail Batch API endpoint",
+        validation_alias=AliasChoices("ZEPTOMAIL_BATCH_URL", "ZEPOMAIL_BATCH_URL"),
     )
-    zepomail_template_url: str = Field(
+    zeptomail_template_url: str = Field(
         default="https://api.zeptomail.in/v1.1/email/template",
-        description="ZeptoMail Template API endpoint"
+        description="ZeptoMail Template API endpoint",
+        validation_alias=AliasChoices("ZEPTOMAIL_TEMPLATE_URL", "ZEPOMAIL_TEMPLATE_URL"),
     )
 
     # ===========================================
@@ -65,7 +74,7 @@ class Settings(BaseSettings):
     # QUEUE CONFIGURATION
     # ===========================================
     enable_queue: bool = True
-    queue_backend: str = Field(default="sqlite", description="Options: memory, sqlite")
+    queue_backend: str = Field(default="sqlite", description="Options: sqlite")
     queue_name: str = "bob_mailer_queue"
     max_queue_size: int = 10000
     worker_concurrency: int = 4
@@ -110,7 +119,7 @@ class Settings(BaseSettings):
     # ===========================================
     # STORAGE & PERSISTENCE
     # ===========================================
-    storage_backend: str = Field(default="memory", description="Options: memory, sqlite, postgres")
+    storage_backend: str = Field(default="sqlite", description="Options: sqlite")
     database_url: str = "sqlite:///bob_mailer.db"
 
     # ===========================================
@@ -131,6 +140,29 @@ class Settings(BaseSettings):
     # ===========================================
     ncert_base_url: str = "http://localhost:3002"
     ncert_api_key: str = ""
+
+    # ===========================================
+    # API SECURITY & REQUEST LIMITS (v3.0)
+    # ===========================================
+    api_host: str = "127.0.0.1"
+    api_port: int = 8080
+    api_auth_required: bool = True
+    api_auth_token: str = Field(default="", repr=False)
+    api_cors_origins: str = ""
+    api_max_body_bytes: int = 1_000_000
+    api_request_timeout: float = 30.0
+
+    # ===========================================
+    # WORKER & RETENTION (v3.0)
+    # ===========================================
+    worker_lease_seconds: int = 300
+    job_retention_days: int = 30
+
+    # ===========================================
+    # WEBHOOK SECURITY (v3.0)
+    # ===========================================
+    webhook_signature_ttl_seconds: int = 300
+    webhook_require_signature: bool = True
 
     model_config = SettingsConfigDict(
         env_file=".env",

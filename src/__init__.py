@@ -1,6 +1,6 @@
 """
 BOB Mailer - Break Ordinary Boundaries
-Enterprise Email System v2.3.0 Beta (2026)
+Enterprise Email System v3.0.0 (August 2026)
 
 Dedicated to: Surendra Singh Chouhan
 Philosophy: Nishkaam Karma Yoga (Selfless Service)
@@ -18,7 +18,7 @@ Features:
 - Webhook handlers for delivery events (campaign integration)
 - Beautiful CLI interface with all commands
 
-v2.2.0 Autonomous Features:
+v3.0.0 reliability features:
 - Autonomous scheduler for scheduled campaigns and cleanup
 - Self-healing worker with stale job recovery
 - Automatic bounce/complaint suppression
@@ -26,17 +26,16 @@ v2.2.0 Autonomous Features:
 - Comprehensive audit logging
 - Input sanitization at all entry points
 
-v2.3.0 Beta Features:
-- Fixed scheduler datetime parsing bugs
-- Fixed health monitor database/rate_limiter checks
-- Integrated bounce suppression with worker sending
-- Full campaign CLI (list, create, show, start, pause, resume, delete, add-recipient, add-variant)
+- Atomic queue claims and rate limiting
+- Aware UTC timestamps and migration-safe SQLite schema
+- Authenticated API and provider-compatible webhook verification
+- Correct campaign variant persistence and recipient lifecycle
 """
 
-__version__ = "2.3.0"
+from .version import __version__, __codename__, __release_label__
+
 __author__ = "Divyanshu Singh Chouhan"
 __license__ = "MIT"
-__codename__ = "Beta"
 
 # =============================================================================
 # Configuration
@@ -86,6 +85,7 @@ from .validators import (
 # Email Sender
 # =============================================================================
 from .sender import ZeptoMailer, Mailer, create_mailer
+from .providers import EmailProvider, ProviderRegistry, get_provider, provider_registry
 
 # =============================================================================
 # Templates
@@ -181,7 +181,7 @@ from .api import (
 )
 
 # =============================================================================
-# Scheduler (v2.2.0 Autonomous)
+# Scheduler (v3.0.0 Autonomous)
 # =============================================================================
 from .scheduler import (
     Scheduler,
@@ -191,7 +191,7 @@ from .scheduler import (
 )
 
 # =============================================================================
-# Audit Logging (v2.2.0 Autonomous)
+# Audit Logging (v3.0.0 Autonomous)
 # =============================================================================
 from .audit import (
     AuditLogger,
@@ -203,7 +203,7 @@ from .audit import (
 )
 
 # =============================================================================
-# Input Sanitization (v2.2.0 Autonomous)
+# Input Sanitization (v3.0.0 Boundary)
 # =============================================================================
 from .sanitize import (
     SanitizeResult,
@@ -229,6 +229,7 @@ __all__ = [
     "__author__",
     "__license__",
     "__codename__",
+    "__release_label__",
 
     # Configuration
     "Settings",
@@ -270,6 +271,10 @@ __all__ = [
     "ZeptoMailer",
     "Mailer",
     "create_mailer",
+    "EmailProvider",
+    "ProviderRegistry",
+    "get_provider",
+    "provider_registry",
 
     # Templates
     "TemplateManager",
@@ -333,13 +338,13 @@ __all__ = [
     "BOBAPIServer",
     "run_server",
 
-    # Scheduler (v2.2.0)
+    # Scheduler (v3.0.0)
     "Scheduler",
     "ScheduledTask",
     "get_scheduler",
     "start_scheduler",
 
-    # Audit (v2.2.0)
+    # Audit (v3.0.0)
     "AuditLogger",
     "AuditAction",
     "AuditSeverity",
@@ -347,7 +352,7 @@ __all__ = [
     "get_audit_logger",
     "audit",
 
-    # Sanitization (v2.2.0)
+    # Sanitization (v3.0.0)
     "SanitizeResult",
     "sanitize_email",
     "sanitize_email_list",
@@ -391,7 +396,7 @@ def send(to: str, subject: str, html: str, **kwargs):
         from src import send
         result = send("user@example.com", "Hello!", "<h1>Hi</h1>")
     """
-    mailer = ZeptoMailer()
+    mailer = get_provider()
     return mailer.send(to=to, subject=subject, html=html, **kwargs)
 
 
@@ -431,7 +436,7 @@ def start_worker(**kwargs):
     worker.start()
 
 
-def start_api(host: str = '0.0.0.0', port: int = 8080):
+def start_api(host: str = None, port: int = None):
     """
     Quick function to start API server
 

@@ -1,120 +1,114 @@
-# BOB Mailer - Quick Start Guide
+# BOB Mailer v3.0.0 — Quick Start
 
-Get up and running in 5 minutes.
+This quick start verifies the local system. It does not send a real email
+until you deliberately configure provider credentials and an approved test
+recipient.
 
----
-
-## 1. Installation
+## 1. Install
 
 ```bash
 git clone https://github.com/MirchiBada/BOB-Mailer.git
 cd BOB-Mailer
-pip install -r requirements.txt
+uv sync --extra dev
 ```
 
-## 2. Configuration
+The project targets Python 3.14 (`>=3.14,<3.15`).
+
+## 2. Verify without credentials
+
+```bash
+uv run pytest -q
+uv run ruff check src tests
+uv run python -m compileall -q src tests
+uv run bob-mailer --help
+```
+
+## 3. Configure locally
 
 ```bash
 cp .env.example .env
 ```
 
-Edit `.env` and add your ZeptoMail API key:
-```bash
-ZEPOMAIL_API_KEY=your_send_mail_token_here
+Set canonical values in the untracked `.env` file:
+
+```dotenv
+EMAIL_PROVIDER=zeptomail
+ZEPTOMAIL_API_KEY=your_send_mail_token_here
+ZEPTOMAIL_FROM_EMAIL=sender@yourdomain.com
+ZEPTOMAIL_FROM_NAME=BOB Mailer
+API_AUTH_REQUIRED=true
+API_AUTH_TOKEN=replace-with-a-long-random-token
 ```
 
-Get your token from: ZeptoMail Dashboard → Mail Agents → Setup Info → Send Mail Token
+The historical `ZEPOMAIL_*` spelling is accepted as a migration alias. New
+deployments should use `ZEPTOMAIL_*`. Never commit `.env` or paste the token
+into chat.
 
-## 3. Verify Setup
-
-```bash
-python -m src.cli config
-```
-
-You should see your configuration with "API Key: Configured" in green.
-
-## 4. Send Your First Email
-
-### Option A: CLI
-```bash
-python -m src.cli test --to your@email.com
-```
-
-### Option B: Python
-```python
-from src import send
-
-result = send(
-    to="your@email.com",
-    subject="Hello from BOB!",
-    html="<h1>It works!</h1>"
-)
-
-print(f"Success: {result['success']}")
-```
-
-## 5. Run Tests
+## 4. Inspect readiness
 
 ```bash
-python tests/test_mailer.py
+uv run bob-mailer config
+uv run bob-mailer health --detailed
 ```
 
-All 17 tests should pass.
+Health can confirm local configuration and endpoint resolution. It does not
+claim that a provider send succeeded.
 
----
+## 5. Exercise the local queue
 
-## Next Steps
-
-### Start Background Worker
 ```bash
-python -m src.cli worker
+uv run bob-mailer enqueue \
+  --to user@example.com \
+  --subject "Local queue test" \
+  --html "<p>Queued locally.</p>"
+uv run bob-mailer stats
 ```
 
-### Start API Server
+Start the worker only after the provider gate is approved:
+
 ```bash
-python -m src.cli api --port 8080
+uv run bob-mailer worker
 ```
 
-### Start Autonomous Scheduler
+## 6. Start the API safely
+
 ```bash
-python -m src.cli scheduler
+uv run bob-mailer api --host 127.0.0.1 --port 8080
 ```
 
-### Check System Health
+Public probes:
+
 ```bash
-python -m src.cli health --detailed
+curl http://127.0.0.1:8080/api/health/live
+curl http://127.0.0.1:8080/api/version
 ```
 
----
+Operational routes require the configured token:
+
+```bash
+curl -H "Authorization: Bearer $API_AUTH_TOKEN" \
+  http://127.0.0.1:8080/api/queue/stats
+```
+
+## 7. Controlled live-send gate
+
+Before running `send` or allowing a worker to submit, confirm the sender
+address/domain, regional endpoint, recipient, provider quota, and rollback
+owner. Use only the approved test address, record the provider response ID,
+and keep the credential out of output. A successful local test is not live
+delivery proof.
 
 ## Troubleshooting
 
-### "API Key not set"
-Edit `.env` and ensure `ZEPOMAIL_API_KEY` is set correctly.
+- **Provider not configured**: set `ZEPTOMAIL_API_KEY` in the untracked `.env`.
+- **API authentication is not configured**: set a non-empty `API_AUTH_TOKEN` or
+  intentionally disable auth only for an isolated local test.
+- **401 from the provider**: verify the token and sender setup in ZeptoMail;
+  do not print the token while diagnosing.
+- **Webhook rejected**: preserve the exact raw body, use the provider secret,
+  and verify the `producer-signature` timestamp is inside the configured TTL.
+- **Module not found**: run `uv sync --extra dev` from the repository root.
 
-### "Module not found"
-Run `pip install -r requirements.txt` to install dependencies.
-
-### "401 Unauthorized"
-Your API key is invalid. Regenerate it from ZeptoMail dashboard.
-
-### "DNS resolution failed"
-Check your internet connection. API uses `api.zeptomail.in`.
-
----
-
-## Common Operations
-
-| Task | Command |
-|------|---------|
-| Send email | `python -m src.cli send --to user@email.com --subject "Hi" --html "<p>Hello</p>"` |
-| Queue email | `python -m src.cli enqueue --to user@email.com --subject "Hi" --priority high` |
-| Check stats | `python -m src.cli stats` |
-| View analytics | `python -m src.cli analytics` |
-| View audit log | `python -m src.cli audit --stats` |
-| List jobs | `python -m src.cli list --status pending` |
-| Cancel job | `python -m src.cli cancel <job_id>` |
-
----
-
-*BOB Mailer v2.2.0 Ultimate Stable*
+See [CAPABILITIES.md](CAPABILITIES.md) for the proof boundary and
+[V3-ARCHITECTURE-RESEARCH.md](V3-ARCHITECTURE-RESEARCH.md) for design and
+competition context.

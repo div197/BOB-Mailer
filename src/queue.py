@@ -8,14 +8,18 @@ Inspired by Nishkaam Karma Yoga - Excellence without Attachment
 
 import uuid
 from datetime import datetime, timedelta
-from typing import Dict, Any, List, Optional, Callable
+from typing import Any
+from collections.abc import Callable
 import logging
 
 from .config import settings
 from .database import (
-    Database, EmailJob, JobStatus, JobPriority,
-    JobRepository, get_database, get_job_repository, get_rate_limiter
+    EmailJob, JobStatus, JobPriority,
+    get_database, get_job_repository, get_rate_limiter
 )
+from .exceptions import QueueFullError, ValidationError
+from .sanitize import sanitize_email_request
+from .time_utils import utc_iso, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +59,7 @@ class EmailQueue:
         self.rate_limiter = get_rate_limiter()
 
         # Event callbacks
-        self._callbacks: Dict[str, List[Callable]] = {
+        self._callbacks: dict[str, list[Callable]] = {
             "job_created": [],
             "job_started": [],
             "job_completed": [],
@@ -67,7 +71,7 @@ class EmailQueue:
 
     def enqueue(
         self,
-        to: List[str] | str,
+        to: list[str] | str,
         subject: str,
         html: str,
         text: str = None,
@@ -116,12 +120,54 @@ class EmailQueue:
                 subject="Urgent Alert",
                 html="<p>Important notification</p>",
                 priority=JobPriority.CRITICAL.value,
-                scheduled_at=datetime.utcnow() + timedelta(hours=1)
+                scheduled_at=utc_now() + timedelta(hours=1)
             )
         """
         # Normalize recipients
         if isinstance(to, str):
             to = [to]
+        else:
+            to = list(to or [])
+
+        # Validate before persistence.  Queueing is a delivery boundary, so
+        # invalid data must not be allowed to wait until a worker is live.
+        validation = sanitize_email_request(
+            to=to,
+            subject=subject,
+            html=html,
+            text=text,
+            cc=kwargs.get('cc'),
+            bcc=kwargs.get('bcc'),
+            attachments=kwargs.get('attachments'),
+        )
+        if not validation.valid:
+            raise ValidationError(
+                "Invalid email request",
+                field="email_request",
+                errors=validation.errors,
+                warnings=validation.warnings,
+            )
+
+        sanitized = validation.value
+        to = sanitized.get('to', to)
+        subject = sanitized.get('subject', subject)
+        html = sanitized.get('html', html or '')
+        text = sanitized.get('text', text)
+        for field_name in ('cc', 'bcc', 'attachments'):
+            if field_name in sanitized:
+                kwargs[field_name] = sanitized[field_name]
+
+        try:
+            priority = int(priority)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(
+                "Priority must be an integer from 1 to 9",
+                field="priority",
+                value=priority,
+            ) from exc
+
+        if self.jobs.count_active() >= settings.max_queue_size:
+            raise QueueFullError(settings.max_queue_size)
 
         # Normalize scheduled_at
         if isinstance(scheduled_at, datetime):
@@ -150,7 +196,7 @@ class EmailQueue:
         logger.info(f"Job {job.id[:8]} enqueued -> {len(to)} recipients, priority={priority}")
         return job
 
-    def enqueue_many(self, jobs_data: List[Dict]) -> List[EmailJob]:
+    def enqueue_many(self, jobs_data: list[dict]) -> list[EmailJob]:
         """
         Enqueue multiple independent emails
 
@@ -168,12 +214,12 @@ class EmailQueue:
 
     def enqueue_batch(
         self,
-        recipients: List[Dict],
+        recipients: list[dict],
         subject: str,
         html: str,
         priority: int = JobPriority.BULK.value,
         **common_kwargs
-    ) -> tuple[str, List[EmailJob]]:
+    ) -> tuple[str, list[EmailJob]]:
         """
         Enqueue batch of personalized emails
 
@@ -237,7 +283,7 @@ class EmailQueue:
         logger.info(f"Batch {batch_id[:8]} created with {len(jobs)} jobs")
         return batch_id, jobs
 
-    def dequeue(self) -> Optional[EmailJob]:
+    def dequeue(self, worker_id: str = None) -> EmailJob | None:
         """
         Get next job ready for processing
 
@@ -247,33 +293,43 @@ class EmailQueue:
         Returns:
             EmailJob ready for sending, or None
         """
-        # Check rate limits first
-        if not self.rate_limiter.is_allowed():
-            logger.debug("Rate limited, waiting...")
+        job = self.jobs.claim_next_pending(
+            worker_id=worker_id or "anonymous-worker",
+            lease_seconds=settings.worker_lease_seconds,
+        )
+        if not job:
             return None
 
-        job = self.jobs.get_next_pending()
-        if job:
-            job.status = JobStatus.PROCESSING.value
-            job.started_at = datetime.utcnow().isoformat()
-            self.jobs.update(job)
-            self._trigger("job_started", job)
+        # Reserve quota only after ownership is established. If another
+        # worker won the race, no rate-limit token is consumed; if quota is
+        # exhausted, return this lease to pending without touching provider
+        # state.
+        if not self.rate_limiter.is_allowed():
+            self.jobs.release_claim(job.id, job.worker_id or "anonymous-worker")
+            logger.debug("Rate limited, released claimed job")
+            return None
+
+        self._trigger("job_started", job)
 
         return job
 
-    def complete(self, job: EmailJob, result: Dict = None, request_id: str = None):
+    def complete(self, job: EmailJob, result: dict = None, request_id: str = None):
         """
-        Mark job as successfully completed
+        Mark local processing as successfully submitted to the provider.
 
         Args:
-            job: The completed job
+            job: The submitted job
             result: API response data
             request_id: ZeptoMail request ID for tracking
         """
-        job.status = JobStatus.COMPLETED.value
-        job.completed_at = datetime.utcnow().isoformat()
+        job.status = JobStatus.SUBMITTED.value
+        job.submitted_at = utc_iso()
+        # Keep the legacy field populated for clients that only understand v2.
+        job.completed_at = job.submitted_at
         job.result = result
         job.request_id = request_id
+        job.lease_until = None
+        job.worker_id = None
         self.jobs.update(job)
         self._trigger("job_completed", job)
         logger.info(f"Job {job.id[:8]} completed (request_id: {request_id})")
@@ -298,13 +354,17 @@ class EmailQueue:
             delay = min(delay, settings.retry_max_delay)
 
             job.status = JobStatus.PENDING.value
-            job.scheduled_at = (datetime.utcnow() + timedelta(seconds=delay)).isoformat()
+            job.scheduled_at = utc_iso(utc_now() + timedelta(seconds=delay))
+            job.lease_until = None
+            job.worker_id = None
             self.jobs.update(job)
             self._trigger("job_retried", job)
             logger.warning(f"Job {job.id[:8]} retry {job.retries}/{job.max_retries} in {delay:.1f}s")
         else:
             job.status = JobStatus.FAILED.value
-            job.completed_at = datetime.utcnow().isoformat()
+            job.completed_at = utc_iso()
+            job.lease_until = None
+            job.worker_id = None
             self.jobs.update(job)
             self._trigger("job_failed", job)
             logger.error(f"Job {job.id[:8]} failed permanently: {error}")
@@ -322,20 +382,49 @@ class EmailQueue:
         job = self.jobs.get(job_id)
         if job and job.status in [JobStatus.PENDING.value, JobStatus.SCHEDULED.value]:
             job.status = JobStatus.CANCELLED.value
+            job.completed_at = utc_iso()
+            job.worker_id = None
+            job.lease_until = None
             self.jobs.update(job)
             logger.info(f"Job {job_id[:8]} cancelled")
             return True
         return False
 
-    def get_job(self, job_id: str) -> Optional[EmailJob]:
+    def cancel_by_client_reference_prefix(self, prefix: str, reason: str = "cancelled") -> int:
+        """Cancel queued jobs belonging to a campaign or other scope.
+
+        The prefix is bound as a SQL value; callers cannot inject an SQL
+        identifier.  Processing jobs are intentionally left alone because a
+        provider request may already be in flight.
+        """
+        with self.db.connection() as conn:
+            cursor = conn.execute("""
+                UPDATE email_jobs
+                SET status = ?, completed_at = ?, error = ?,
+                    worker_id = NULL, lease_until = NULL
+                WHERE client_reference LIKE ?
+                AND status IN (?, ?, ?)
+            """, (
+                JobStatus.CANCELLED.value,
+                utc_iso(),
+                reason,
+                f"{prefix}%",
+                JobStatus.PENDING.value,
+                JobStatus.SCHEDULED.value,
+                JobStatus.RETRYING.value,
+            ))
+            conn.commit()
+            return cursor.rowcount
+
+    def get_job(self, job_id: str) -> EmailJob | None:
         """Get job by ID"""
         return self.jobs.get(job_id)
 
-    def get_batch(self, batch_id: str) -> List[EmailJob]:
+    def get_batch(self, batch_id: str) -> list[EmailJob]:
         """Get all jobs in a batch"""
         return self.jobs.get_by_batch(batch_id)
 
-    def get_jobs(self, status: str = None, limit: int = 100, offset: int = 0) -> List[EmailJob]:
+    def get_jobs(self, status: str = None, limit: int = 100, offset: int = 0) -> list[EmailJob]:
         """
         Get jobs with optional filtering
 
@@ -356,9 +445,17 @@ class EmailQueue:
     def pending_count(self) -> int:
         """Get count of pending + scheduled jobs"""
         stats = self.jobs.count_by_status()
-        return stats.get(JobStatus.PENDING.value, 0) + stats.get(JobStatus.SCHEDULED.value, 0)
+        return sum(
+            stats.get(state.value, 0)
+            for state in (
+                JobStatus.PENDING,
+                JobStatus.SCHEDULED,
+                JobStatus.PROCESSING,
+                JobStatus.RETRYING,
+            )
+        )
 
-    def stats(self) -> Dict[str, Any]:
+    def stats(self) -> dict[str, Any]:
         """Get comprehensive queue statistics"""
         return self.jobs.get_statistics()
 
@@ -404,7 +501,7 @@ class EmailQueue:
 
 
 # Global queue instance
-_queue: Optional[EmailQueue] = None
+_queue: EmailQueue | None = None
 
 
 def get_queue() -> EmailQueue:
