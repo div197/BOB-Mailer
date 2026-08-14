@@ -36,6 +36,11 @@ uv run pip-audit -r requirements.txt
 Do not use Python 3.15 prerelease behavior as a release proof. Do not treat a
 provider endpoint DNS check as a successful send.
 
+GitHub Actions are intentionally not used in this repository. Do not create or
+reintroduce `.github/workflows` unless the user explicitly reverses this
+decision. Release evidence comes from the local `uv` gate suite and an
+itemized manual review of the diff and secret surfaces.
+
 ## Architecture
 
 ```text
