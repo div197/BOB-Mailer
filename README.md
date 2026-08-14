@@ -147,6 +147,10 @@ The API exposes `/api/health/live`, `/api/health/ready`, `/api/version`,
 authenticated send/queue/analytics/campaign routes, and signed webhook
 ingress at `/api/webhooks/zeptomail`.
 
+For webhook setup, local verification, and the exact boundary between send
+acceptance, Gmail receipt, and provider delivery events, see the
+[webhook operations runbook](docs/WEBHOOK-OPERATIONS.md).
+
 ## Repository map
 
 ```text
@@ -168,6 +172,7 @@ tests/
   test_v3_contracts.py   v3 invariant and security regression suite
 docs/
   V3-ARCHITECTURE-RESEARCH.md  research, competition, and upgrade boundary
+  WEBHOOK-OPERATIONS.md         webhook setup, security, tests, and live gate
 ```
 
 ## Scope and competition

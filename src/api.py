@@ -14,7 +14,7 @@ import secrets
 import threading
 import uuid
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs, unquote
+from urllib.parse import urlparse, parse_qs, unquote_plus
 from typing import Any
 from collections.abc import Callable
 
@@ -180,7 +180,7 @@ class Request:
             try:
                 decoded = self.raw_body.decode('utf-8')
                 if decoded.startswith('data='):
-                    decoded = unquote(decoded.split('=', 1)[1])
+                    decoded = unquote_plus(decoded.split('=', 1)[1])
                 self._json = json.loads(decoded)
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 self.json_error = str(exc)

@@ -201,6 +201,19 @@ exit gate; a later phase must not hide a failed earlier gate.
 Exit gate: a clean main checkout reproduces the same test and audit evidence;
 no credential is present in the repository, logs, fixtures, or artifacts.
 
+### Webhook POC checkpoint — checked 2026-08-14
+
+The local webhook receiver has now been hardened for ZeptoMail's documented
+URL-decoded `data=` form body, including `+` space encoding. The API-level
+test proves signed delivery admission, nested payload normalization, replay
+deduplication, and invalid-signature rejection. This is still local proof.
+The public URL, ZeptoMail dashboard registration, and live provider webhook
+round trip remain operational gates. The current synchronous callback path
+also claims the receipt before callback execution and has no durable retry
+outbox; business-critical webhook processing therefore remains a later
+reliability phase. See
+[`docs/WEBHOOK-OPERATIONS.md`](WEBHOOK-OPERATIONS.md) for the runbook.
+
 ### Phase 1 — Template Artifact v1 (implemented locally)
 
 `src/template_artifacts.py` now provides the small, versioned contract before

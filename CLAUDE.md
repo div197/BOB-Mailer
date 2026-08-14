@@ -79,6 +79,10 @@ through the adapter contract when supported.
 | `src/template_artifacts.py` | immutable compiled-template contract, hashes, and variable declarations |
 | `src/time_utils.py` | aware UTC serialization and legacy timestamp parsing |
 
+Webhook setup and evidence boundaries are maintained in
+`docs/WEBHOOK-OPERATIONS.md`. A send-API success, mailbox receipt, and
+provider delivery/open/click webhook are separate facts.
+
 ## Provider configuration
 
 Use canonical names in new deployments:
