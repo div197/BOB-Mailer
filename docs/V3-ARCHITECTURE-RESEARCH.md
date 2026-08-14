@@ -105,6 +105,175 @@ Sources: [ZeptoMail API](https://www.zoho.com/zeptomail/help/api/email-sending.h
 
 The phrases “Invoke 0” and “Email 0” do not identify a single direct email-delivery competitor in the available evidence. Search results identify [Invoke](https://github.com/invoke-ai/InvokeAI) as a creative-media application, [Invoke](https://github.com/pyinvoke/invoke) as a Python task-execution library, and [0.email](https://0.email/) as an email client category rather than a transactional sending API. They should not drive architecture decisions unless the exact product or URL is supplied.
 
+## Emailcn decision
+
+Checked at: 2026-08-14. The referenced repository is [shadcn-labs/emailcn](https://github.com/shadcn-labs/emailcn).
+
+Emailcn is a strong reference for the authoring side of BOB Mailer. Its README
+describes free, reusable components for React Email, MJML React, and JSX Email;
+its package is a private Next.js application; and its registry exposes
+theme-aware components through a shadcn-compatible format. The repository is
+MIT-licensed. These facts are directly useful, but they do not make Emailcn a
+drop-in Python library or a delivery provider.
+
+| Emailcn strength | BOB Mailer use | Boundary we preserve |
+|---|---|---|
+| Component registry and composable email blocks | Build a reusable, agent-discoverable template catalog | The delivery core consumes an approved compiled artifact, not arbitrary JSX or a remote registry at send time |
+| Theme tokens and multiple visual systems | Give templates explicit theme/version metadata and deterministic previews | Themes must pass BOB’s accessibility, size, URL, unsubscribe, and client-compatibility checks |
+| React Email, MJML React, and JSX Email bases | Keep renderer choice in the authoring contract | One canonical compiled HTML/text artifact is submitted to the queue; renderer disagreement is never resolved during a live send |
+| shadcn registry ergonomics | Let agents add a known component by name and revision | Registry installation is a build-time action with a pinned source revision and license record |
+
+### Decision: adopt the ideas and selected MIT-licensed assets, not the application wholesale
+
+The current BOB Mailer repository is a Python delivery system with a durable
+SQLite queue, provider adapters, signed webhook ingress, and a small built-in
+Markdown/Jinja renderer. Importing Emailcn’s Next.js runtime into `src/` would
+cross language, deployment, and trust boundaries without improving queue or
+provider correctness. It would also turn three possible renderers into three
+possible output semantics.
+
+The chosen architecture is an optional authoring plane connected by a stable
+template-artifact contract:
+
+```text
+Emailcn-compatible authoring plane
+  source + theme + declared variables
+             │ build/publish only
+             ▼
+deterministic Template Artifact v1
+  subject + preview + HTML + text + metadata + content hash
+             │ authenticated API / local import
+             ▼
+BOB Mailer Python core
+  validate → persist → lease → provider submit → webhook evidence
+```
+
+React Email is the first authoring target because it is Emailcn’s default base
+and maps cleanly to component-oriented templates. MJML React is a later
+compatibility option when a measured client matrix justifies it. JSX Email is
+not added merely because it exists; it must earn inclusion through a concrete
+template or renderer requirement. At no point may the production send path
+fetch Emailcn, execute untrusted authoring code, or depend on a remote registry.
+
+If Emailcn source is copied rather than referenced, the future change must
+pin a commit, preserve the MIT notice, record the exact files and dependencies,
+and pass a license/dependency audit. The first integration slice should prefer
+the contract and a small, reviewed component subset over a bulk vendor copy.
+
+## Nishkaam engineering plan after the v3.0 foundation
+
+The v3.0 merge is a source-control milestone, not proof of a live production
+system. The following sequence is the smallest complete route from the proven
+local foundation to a genuinely agent-first email platform. Each phase has an
+exit gate; a later phase must not hide a failed earlier gate.
+
+### Phase 0 — release the proven foundation
+
+- Merge the reviewed v3.0 branch to `main` and keep the branch history intact.
+- Add required GitHub checks for tests, Ruff, compile, lock consistency, audit,
+  and secret scanning before calling `main` release-ready.
+- Tag the exact v3.0 commit only after the main-branch checks reproduce locally.
+- Record live provider send, verified sender domain, DNS, public webhook, and
+  deployment as separate amber operational gates.
+
+Exit gate: a clean main checkout reproduces the same test and audit evidence;
+no credential is present in the repository, logs, fixtures, or artifacts.
+
+### Phase 1 — define Template Artifact v1
+
+Add a small, versioned contract before adding a JavaScript workspace. The
+artifact should contain an immutable `artifact_id` and `revision`, source and
+renderer metadata, subject and preview-text templates, compiled HTML and text,
+declared personalization variables with types/default policy, legal-footer and
+unsubscribe requirements, creation time, and a SHA-256 content hash.
+
+Required invariants:
+
+- the same source and pinned toolchain produce the same normalized HTML/text;
+- declared variables are the only variables that may reach rendering;
+- HTML is sanitized and size/URL/alt-text checks run before publication;
+- a send references an immutable revision, never a mutable template name;
+- a failed or superseded publication cannot become sendable by accident.
+
+Exit gate: schema tests, deterministic-build tests, malicious-variable tests,
+artifact hash tests, and queue/API tests proving that a job records its exact
+template revision.
+
+### Phase 2 — build the isolated authoring bridge
+
+Create an isolated authoring workspace or companion deployment; do not turn the
+Python delivery package into a Next.js runtime. Pin the selected Emailcn
+snapshot and renderer dependencies. Provide a build command that emits the
+Template Artifact v1 contract and a preview command that never has access to
+provider credentials.
+
+The first component slice should be deliberately small: layout, typography,
+text, link/button, image with alt text, divider, and legal footer. Add theme
+tokens and ecommerce/marketing blocks only after the base slice passes the
+artifact and client-compatibility gates. The registry is an authoring input,
+not a production runtime dependency.
+
+Exit gate: a clean build works offline from the pinned lockfile, produces HTML
+and text without network fetches, preserves third-party notices, and imports
+the artifact into BOB Mailer without bypassing existing sanitization.
+
+### Phase 3 — agent-first template lifecycle
+
+Expose draft, validate, preview, publish, supersede, and rollback operations
+with machine-readable responses and request IDs. Agents must be able to ask
+which variables are required, which revisions are publishable, why validation
+failed, and which immutable revision a campaign uses. Humans review the same
+state; they do not need to reconstruct it from logs.
+
+Exit gate: restart/replay tests prove that an interrupted agent can resume from
+durable state, and an old campaign cannot silently change when a new revision
+is published.
+
+### Phase 4 — deliverability and compliance preflight
+
+Add deterministic preflight checks for recipient/header injection, HTML safety,
+plain-text parity, preview text, link schemes, image alt text, message size,
+unsubscribe requirements for eligible traffic, and provider-specific limits.
+Return structured errors and warnings. Never silently rewrite a published
+artifact during queue processing.
+
+Exit gate: fixture corpus covers valid, malformed, hostile, oversized, and
+legacy templates; every rejection has a stable code and recovery action.
+
+### Phase 5 — provider capability expansion
+
+Keep ZeptoMail as the first adapter and add Resend, Postmark, or SES only when a
+real requirement and current contract evidence exist. Model capabilities rather
+than lowest-common-denominator guesses: idempotency, batch limits, tags,
+streams/configuration sets, webhook signatures, suppression semantics, and
+retry-after behavior. Reuse one provider-neutral domain event model.
+
+Exit gate: each adapter passes the same fake-transport contract suite, records
+submission separately from delivery, and documents the provider-specific live
+smoke required for release.
+
+### Phase 6 — operations, evidence, and scale
+
+Add optional OpenTelemetry/Prometheus integrations only after metric names,
+cardinality, request IDs, retention, and PII policy are stable. Measure SQLite
+contention, queue latency, retry volume, webhook lag, and campaign volume
+before considering a broker, Celery, Temporal, or a hosted database. Scale is a
+response to measured pressure, not a badge of completeness.
+
+Exit gate: load/recovery tests, backup/restore proof, retention verification,
+dependency/SBOM/secret scans, and a supervised public deployment rehearsal all
+pass with the evidence retained.
+
+### Definition of complete v3
+
+BOB Mailer v3 is complete only when the local engineering gates and the
+credentialed operational gates are both green: deterministic template artifacts
+are immutable and safe, an agent can operate the full lifecycle from durable
+state, provider submission and delivery events remain distinct, retries are
+bounded and auditable, public webhooks are authenticated and replay-safe, and
+the deployed service has been tested end to end. Main-branch merge alone is
+not that claim.
+
 ## v3 implementation order
 
 1. **Completed locally:** provider-safe state machine, signed webhooks, receipt deduplication, status transitions, and campaign consistency.
