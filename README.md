@@ -29,6 +29,9 @@ gates until explicitly tested with configured credentials.
   HMAC-SHA256, replay receipt deduplication, and nested payload normalization.
 - Campaign persistence, variant serialization, monotonic recipient states,
   cancellation boundaries, and sample-size-aware A/B confidence calculation.
+- Immutable Template Artifact v1 provenance with deterministic content hashes,
+  declared personalization variables, compiled-content safety checks, and
+  migration-safe queue references that cannot be rewritten after enqueue.
 - Regression coverage for the above invariants plus the legacy compatibility
   smoke suite.
 
@@ -156,6 +159,7 @@ src/
   queue.py       validation-aware durable queue
   sanitize.py    boundary sanitization
   sender.py      ZeptoMail adapter
+  template_artifacts.py immutable compiled-template contract and provenance
   templates.py   strict, traversal-safe template rendering
   webhooks.py    signed provider events and receipt idempotency
   worker.py      leased queue worker and suppression checks

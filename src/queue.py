@@ -19,6 +19,7 @@ from .database import (
 )
 from .exceptions import QueueFullError, ValidationError
 from .sanitize import sanitize_email_request
+from .template_artifacts import validate_template_artifact_reference
 from .time_utils import utc_iso, utc_now
 
 logger = logging.getLogger(__name__)
@@ -77,6 +78,9 @@ class EmailQueue:
         text: str = None,
         priority: int = JobPriority.NORMAL.value,
         scheduled_at: str | datetime = None,
+        template_artifact_id: str | None = None,
+        template_artifact_revision: int | None = None,
+        template_artifact_sha256: str | None = None,
         **kwargs
     ) -> EmailJob:
         """
@@ -100,6 +104,9 @@ class EmailQueue:
                 - client_reference: Custom reference ID
                 - template: Template name
                 - template_data: Template variables dict
+                - template_artifact_id: Immutable compiled-template identity
+                - template_artifact_revision: Published artifact revision
+                - template_artifact_sha256: Content hash for the artifact revision
                 - tags: List of tags for categorization
                 - metadata: Custom metadata dict
 
@@ -166,6 +173,19 @@ class EmailQueue:
                 value=priority,
             ) from exc
 
+        try:
+            artifact_reference = validate_template_artifact_reference(
+                template_artifact_id,
+                template_artifact_revision,
+                template_artifact_sha256,
+            )
+        except ValueError as exc:
+            raise ValidationError(
+                "Invalid template artifact reference",
+                field="template_artifact",
+                reason=str(exc),
+            ) from exc
+
         if self.jobs.count_active() >= settings.max_queue_size:
             raise QueueFullError(settings.max_queue_size)
 
@@ -186,6 +206,15 @@ class EmailQueue:
             scheduled_at=scheduled_at,
             status=status,
             max_retries=kwargs.pop('max_retries', settings.max_retries),
+            template_artifact_id=(
+                artifact_reference.artifact_id if artifact_reference else None
+            ),
+            template_artifact_revision=(
+                artifact_reference.revision if artifact_reference else None
+            ),
+            template_artifact_sha256=(
+                artifact_reference.content_sha256 if artifact_reference else None
+            ),
             **kwargs
         )
 

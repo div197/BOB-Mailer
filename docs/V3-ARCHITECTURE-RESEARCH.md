@@ -201,25 +201,35 @@ exit gate; a later phase must not hide a failed earlier gate.
 Exit gate: a clean main checkout reproduces the same test and audit evidence;
 no credential is present in the repository, logs, fixtures, or artifacts.
 
-### Phase 1 — define Template Artifact v1
+### Phase 1 — Template Artifact v1 (implemented locally)
 
-Add a small, versioned contract before adding a JavaScript workspace. The
-artifact should contain an immutable `artifact_id` and `revision`, source and
-renderer metadata, subject and preview-text templates, compiled HTML and text,
-declared personalization variables with types/default policy, legal-footer and
-unsubscribe requirements, creation time, and a SHA-256 content hash.
+`src/template_artifacts.py` now provides the small, versioned contract before
+any JavaScript workspace is added. It contains an immutable `artifact_id` and
+`revision`, source and renderer metadata, subject and preview-text templates,
+compiled HTML and text, declared personalization variables with types/default
+policy, legal-footer and unsubscribe requirements, creation time, and a
+SHA-256 content hash. `src/database.py` and `src/queue.py` persist and validate
+the all-or-none artifact reference on every queued job, while `src/api.py`
+returns that provenance to an agent. The repository guard and SQLite trigger
+prevent a queued job's artifact identity or hash from being rewritten during
+later lifecycle updates.
 
 Required invariants:
 
-- the same source and pinned toolchain produce the same normalized HTML/text;
+- the content hash is canonical and independent of artifact identity, revision,
+  map ordering, and creation timestamp;
 - declared variables are the only variables that may reach rendering;
-- HTML is sanitized and size/URL/alt-text checks run before publication;
+- HTML and plain text are already compiled and sanitized before the artifact
+  can be accepted;
 - a send references an immutable revision, never a mutable template name;
 - a failed or superseded publication cannot become sendable by accident.
 
-Exit gate: schema tests, deterministic-build tests, malicious-variable tests,
-artifact hash tests, and queue/API tests proving that a job records its exact
-template revision.
+The local exit gate for this implementation is: schema,
+deterministic-build, malicious-content, tamper, migration, repository, and
+queue-reference tests.
+The authoring bridge, publication registry, renderer parity, URL/alt-text
+preflight, and live provider smoke remain later gates; this contract does not
+claim that those capabilities already exist.
 
 ### Phase 2 — build the isolated authoring bridge
 

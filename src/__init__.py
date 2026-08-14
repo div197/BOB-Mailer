@@ -91,6 +91,14 @@ from .providers import EmailProvider, ProviderRegistry, get_provider, provider_r
 # Templates
 # =============================================================================
 from .templates import TemplateManager
+from .template_artifacts import (
+    ARTIFACT_SCHEMA_VERSION,
+    TemplateArtifact,
+    TemplateArtifactError,
+    TemplateArtifactReference,
+    TemplateVariable,
+    validate_template_artifact_reference,
+)
 
 # =============================================================================
 # Queue System
@@ -278,6 +286,12 @@ __all__ = [
 
     # Templates
     "TemplateManager",
+    "ARTIFACT_SCHEMA_VERSION",
+    "TemplateArtifact",
+    "TemplateArtifactError",
+    "TemplateArtifactReference",
+    "TemplateVariable",
+    "validate_template_artifact_reference",
 
     # Queue
     "EmailQueue",

@@ -4,7 +4,9 @@ import base64
 import hashlib
 import hmac
 import json
+import sqlite3
 import time
+from datetime import UTC, datetime
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request as URLRequest
@@ -17,10 +19,17 @@ from src.api import BOBAPIServer
 from src.campaigns import CampaignManager, VariantType
 from src.config import Settings, settings
 from src.database import Database, EmailJob, JobRepository, JobStatus, RateLimiter
+from src.exceptions import ValidationError
 from src.health import MetricsCollector
 from src.providers import EmailProvider, get_provider, provider_registry
 from src.sender import ZeptoMailer
 from src.sanitize import sanitize_email_list, sanitize_email_request
+from src.template_artifacts import (
+    TemplateArtifact,
+    TemplateArtifactReference,
+    TemplateVariable,
+    validate_template_artifact_reference,
+)
 from src.templates import TemplateManager
 from src.time_utils import parse_datetime, utc_iso
 from src.webhooks import WebhookEventType, WebhookHandler
@@ -190,6 +199,269 @@ def test_templates_are_strict_without_breaking_optional_fields(tmp_path):
     assert "Body" in rendered
     with pytest.raises(ValueError):
         manager.render("../notification", {})
+
+
+def _build_test_artifact(**overrides):
+    values = {
+        "artifact_id": "welcome",
+        "revision": 1,
+        "source_format": "markdown-jinja",
+        "renderer": "bob-markdown",
+        "source_revision": "git:abc123",
+        "subject_template": "Welcome {{ name }}",
+        "preview_text_template": "A message for {{ name }}",
+        "html": "<p>Welcome to BOB Mailer.</p>",
+        "text": "Welcome to BOB Mailer.",
+        "variables": [
+            {"name": "name", "type": "string"},
+            {"name": "locale", "type": "string", "required": False, "default": "en-IN"},
+        ],
+        "legal_footer_required": True,
+        "unsubscribe_required": True,
+        "metadata": {"theme": "default", "audience": "customer"},
+        "created_at": datetime(2026, 8, 14, 10, 0, tzinfo=UTC),
+    }
+    values.update(overrides)
+    return TemplateArtifact.build(**values)
+
+
+def test_template_artifact_hash_is_deterministic_and_round_trips():
+    first = _build_test_artifact()
+    second = _build_test_artifact(
+        artifact_id="welcome-copy",
+        revision=7,
+        created_at=datetime(2026, 8, 15, 10, 0, tzinfo=UTC),
+        variables=[
+            {"name": "locale", "type": "string", "required": False, "default": "en-IN"},
+            {"name": "name", "type": "string"},
+        ],
+        metadata={"audience": "customer", "theme": "default"},
+    )
+
+    assert first.content_sha256 == second.content_sha256
+    assert first.canonical_content() == second.canonical_content()
+    assert first.reference() == TemplateArtifactReference(
+        artifact_id="welcome",
+        revision=1,
+        content_sha256=first.content_sha256,
+    )
+    assert TemplateArtifact.from_json(first.to_json()) == first
+    assert first.to_json() == TemplateArtifact.from_json(first.to_json()).to_json()
+
+
+def test_template_artifact_rejects_undeclared_tampered_and_uncompiled_content():
+    with pytest.raises(ValueError, match="undeclared template variables"):
+        _build_test_artifact(subject_template="Welcome {{ missing }}")
+
+    with pytest.raises(ValueError, match="already be sanitized"):
+        _build_test_artifact(subject_template="Welcome\n{{ name }}")
+
+    with pytest.raises(ValueError, match="already be sanitized"):
+        _build_test_artifact(html="<p>Welcome</p><script>alert(1)</script>")
+
+    with pytest.raises(ValueError, match="unrendered template marker"):
+        _build_test_artifact(html="<p>Welcome {{ name }}</p>")
+
+    artifact = _build_test_artifact()
+    tampered = artifact.to_dict()
+    tampered["content_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="content_sha256"):
+        TemplateArtifact.model_validate(tampered)
+
+    with pytest.raises(ValueError, match="unique names"):
+        _build_test_artifact(
+            variables=[
+                TemplateVariable(name="name"),
+                TemplateVariable(name="name"),
+            ]
+        )
+
+
+def test_template_artifact_reference_is_all_or_none():
+    artifact = _build_test_artifact()
+    reference = validate_template_artifact_reference(
+        artifact.artifact_id,
+        artifact.revision,
+        artifact.content_sha256,
+    )
+    assert reference == artifact.reference()
+
+    with pytest.raises(ValueError, match="supplied together"):
+        validate_template_artifact_reference(artifact.artifact_id, None, artifact.content_sha256)
+
+    with pytest.raises(ValueError):
+        validate_template_artifact_reference(artifact.artifact_id, artifact.revision, "bad")
+
+    with pytest.raises(ValueError, match="supplied together"):
+        EmailJob(
+            to=["person@example.com"],
+            subject="Subject",
+            html="<p>Body</p>",
+            template_artifact_id=artifact.artifact_id,
+        )
+
+
+def test_template_artifact_provenance_persists_through_job_repository(tmp_path):
+    artifact = _build_test_artifact()
+    database = Database(str(tmp_path / "artifact-jobs.sqlite"))
+    repository = JobRepository(database)
+    reference = artifact.reference()
+    job = repository.create(
+        EmailJob(
+            to=["person@example.com"],
+            subject="Subject",
+            html="<p>Body</p>",
+            template_artifact_id=reference.artifact_id,
+            template_artifact_revision=reference.revision,
+            template_artifact_sha256=reference.content_sha256,
+        )
+    )
+
+    stored = repository.get(job.id)
+    assert stored is not None
+    assert stored.template_artifact_id == reference.artifact_id
+    assert stored.template_artifact_revision == reference.revision
+    assert stored.template_artifact_sha256 == reference.content_sha256
+
+    stored.template_artifact_revision = 2
+    with pytest.raises(ValueError, match="immutable once queued"):
+        repository.update(stored)
+
+    stored = repository.get(job.id)
+    assert stored is not None
+    assert stored.template_artifact_revision == 1
+    stored.status = JobStatus.SUBMITTED.value
+    assert repository.update(stored) is True
+    updated = repository.get(job.id)
+    assert updated is not None
+    assert updated.template_artifact_revision == 1
+
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        with database.connection() as connection:
+            connection.execute(
+                "UPDATE email_jobs SET template_artifact_revision = 3 WHERE id = ?",
+                (job.id,),
+            )
+
+
+def test_template_artifact_columns_are_added_to_existing_v2_database(tmp_path):
+    database_path = tmp_path / "legacy-v2.sqlite"
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            """
+            CREATE TABLE email_jobs (
+                id TEXT PRIMARY KEY,
+                to_recipients TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                html TEXT NOT NULL,
+                priority INTEGER,
+                status TEXT,
+                scheduled_at TEXT,
+                batch_id TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.commit()
+
+    Database(str(database_path))
+    with sqlite3.connect(database_path) as connection:
+        columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(email_jobs)")
+        }
+    assert {
+        "template_artifact_id",
+        "template_artifact_revision",
+        "template_artifact_sha256",
+    } <= columns
+
+
+def test_queue_rejects_partial_artifact_reference_and_persists_valid_reference(
+    tmp_path, monkeypatch
+):
+    import src.api as api_module
+    import src.queue as queue_module
+
+    database = Database(str(tmp_path / "artifact-queue.sqlite"))
+    repository = JobRepository(database)
+    monkeypatch.setattr(queue_module, "get_database", lambda: database)
+    monkeypatch.setattr(queue_module, "get_job_repository", lambda: repository)
+    monkeypatch.setattr(queue_module, "get_rate_limiter", lambda: RateLimiter(database))
+    queue = queue_module.EmailQueue()
+    monkeypatch.setattr(queue_module, "get_queue", lambda: queue)
+
+    class FakeRequest:
+        def __init__(self, payload=None, params=None):
+            self.json = payload
+            self.request_id = "artifact-test-request"
+            self.params = params or {}
+
+        def get_param(self, name, default=None):
+            return self.params.get(name, default)
+
+    invalid_api_response = api_module.enqueue_email(
+        FakeRequest(
+            {
+                "to": "person@example.com",
+                "subject": "Subject",
+                "html": "<p>Body</p>",
+                "template_artifact_id": "welcome",
+            }
+        )
+    )
+    invalid_api_payload = json.loads(invalid_api_response[0])
+    assert invalid_api_response[1] == 400
+    assert invalid_api_payload["error"]["code"] == "INVALID_QUEUE_REQUEST"
+
+    with pytest.raises(ValidationError, match="Invalid template artifact reference"):
+        queue.enqueue(
+            to="person@example.com",
+            subject="Subject",
+            html="<p>Body</p>",
+            template_artifact_id="welcome",
+        )
+
+    artifact = _build_test_artifact()
+    job = queue.enqueue(
+        to="person@example.com",
+        subject="Subject",
+        html="<p>Body</p>",
+        template_artifact_id=artifact.artifact_id,
+        template_artifact_revision=artifact.revision,
+        template_artifact_sha256=artifact.content_sha256,
+    )
+    assert job.template_artifact_id == artifact.artifact_id
+    assert job.template_artifact_revision == artifact.revision
+    assert job.template_artifact_sha256 == artifact.content_sha256
+
+    valid_api_response = api_module.enqueue_email(
+        FakeRequest(
+            {
+                "to": "person@example.com",
+                "subject": "Subject",
+                "html": "<p>Body</p>",
+                "template_artifact_id": artifact.artifact_id,
+                "template_artifact_revision": artifact.revision,
+                "template_artifact_sha256": artifact.content_sha256,
+            }
+        )
+    )
+    valid_api_payload = json.loads(valid_api_response[0])
+    assert valid_api_response[1] == 200
+    assert valid_api_payload["data"]["template_artifact_id"] == artifact.artifact_id
+    assert valid_api_payload["data"]["template_artifact_revision"] == artifact.revision
+    assert valid_api_payload["data"]["template_artifact_sha256"] == artifact.content_sha256
+
+    listed = api_module.list_jobs(FakeRequest(params={"limit": "50"}))
+    listed_payload = json.loads(listed[0])
+    listed_job = next(
+        item for item in listed_payload["data"]["jobs"] if item["id"] == job.id
+    )
+    assert listed_job["template_artifact_sha256"] == artifact.content_sha256
+
+    details = api_module.get_job(FakeRequest(), job.id)
+    details_payload = json.loads(details[0])
+    assert details_payload["data"]["template_artifact_id"] == artifact.artifact_id
 
 
 def test_campaign_persistence_and_monotonic_recipient_metrics(tmp_path):
