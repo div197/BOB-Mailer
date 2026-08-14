@@ -9,10 +9,10 @@ import argparse
 import sys
 import time
 import logging
-from datetime import datetime
-from typing import Optional
 
 from .config import settings
+from .time_utils import utc_now
+from .version import __version__
 
 
 # =============================================================================
@@ -84,7 +84,7 @@ def print_banner():
 ║                                                                  ║
 ║              {Colors.BOLD_YELLOW}★ Break Ordinary Boundaries ★{Colors.BOLD_CYAN}                    ║
 ║                                                                  ║
-║   {Colors.DIM}Enterprise Email System v2.2.0 Autonomous{Colors.BOLD_CYAN}                    ║
+║   {Colors.DIM}Enterprise Email System v3.0.0 Agent-First{Colors.BOLD_CYAN}                 ║
 ║   {Colors.DIM}Dedicated to: Surendra Singh Chouhan{Colors.BOLD_CYAN}                        ║
 ║                                                                  ║
 ╚══════════════════════════════════════════════════════════════════╝{Colors.RESET}
@@ -126,7 +126,7 @@ def key_value(key: str, value: str, indent: int = 0):
 def table_row(cols: list, widths: list):
     """Print table row"""
     row = ""
-    for col, width in zip(cols, widths):
+    for col, width in zip(cols, widths, strict=True):
         row += f"{str(col):<{width}} "
     print(row)
 
@@ -160,7 +160,7 @@ def spinner(msg: str, duration: float = 0.5):
 
 def cmd_send(args):
     """Send a single email immediately"""
-    from .sender import ZeptoMailer
+    from .providers import get_provider
     from .validators import validate_email
 
     header("Sending Email")
@@ -178,9 +178,9 @@ def cmd_send(args):
         info(f"Recipient: {Colors.BOLD}{args.to}{Colors.RESET}")
         info(f"Subject: {Colors.BOLD}{args.subject}{Colors.RESET}")
 
-        spinner("Connecting to ZeptoMail API", 0.3)
+        spinner(f"Connecting to {settings.email_provider} API", 0.3)
 
-        mailer = ZeptoMailer()
+        mailer = get_provider()
 
         spinner("Sending email", 0.2)
 
@@ -197,7 +197,7 @@ def cmd_send(args):
 
         print()
         if result['success']:
-            success(f"Email sent successfully!")
+            success("Email sent successfully!")
             key_value("Request ID", result.get('request_id', 'N/A'))
             key_value("Status Code", str(result['status_code']))
             return 0
@@ -241,7 +241,7 @@ def cmd_enqueue(args):
         )
 
         print()
-        success(f"Email queued successfully!")
+        success("Email queued successfully!")
         key_value("Job ID", job.id)
         key_value("Status", "pending")
 
@@ -311,6 +311,7 @@ def cmd_stats(args):
     status_colors = {
         'pending': Colors.YELLOW,
         'processing': Colors.CYAN,
+        'submitted': Colors.GREEN,
         'completed': Colors.GREEN,
         'failed': Colors.RED,
         'cancelled': Colors.DIM,
@@ -363,6 +364,7 @@ def cmd_status(args):
     status_colors = {
         'pending': (Colors.YELLOW, "⏳"),
         'processing': (Colors.CYAN, "⚙"),
+        'submitted': (Colors.GREEN, "✓"),
         'completed': (Colors.GREEN, "✓"),
         'failed': (Colors.RED, "✗"),
         'cancelled': (Colors.DIM, "⊘"),
@@ -384,6 +386,8 @@ def cmd_status(args):
         key_value("Scheduled", job.scheduled_at, 1)
     if job.started_at:
         key_value("Started", job.started_at, 1)
+    if job.submitted_at:
+        key_value("Submitted", job.submitted_at, 1)
     if job.completed_at:
         key_value("Completed", job.completed_at, 1)
 
@@ -424,6 +428,7 @@ def cmd_list(args):
     status_colors = {
         'pending': Colors.YELLOW,
         'processing': Colors.CYAN,
+        'submitted': Colors.GREEN,
         'completed': Colors.GREEN,
         'failed': Colors.RED,
         'cancelled': Colors.DIM,
@@ -454,7 +459,7 @@ def cmd_cancel(args):
         success(f"Job {args.job_id[:8]} cancelled")
         return 0
     else:
-        error(f"Could not cancel (not found or already processed)")
+        error("Could not cancel (not found or already processed)")
         return 1
 
 
@@ -475,16 +480,23 @@ def cmd_cleanup(args):
 
 def cmd_test(args):
     """Send test email"""
-    from .sender import ZeptoMailer
+    from .providers import get_provider
 
     print_banner()
     header("Test Email")
 
     try:
-        mailer = ZeptoMailer()
+        mailer = get_provider()
+        connection = mailer.test_connection()
 
-        key_value("API URL", mailer.api_url, 1)
-        key_value("From", f"{mailer.from_name} <{mailer.from_email}>", 1)
+        key_value("Provider", settings.email_provider, 1)
+        key_value("API URL", connection.get("api_url", "configured"), 1)
+        key_value(
+            "From",
+            f"{connection.get('from_name', 'configured')} "
+            f"<{connection.get('from_email', 'configured')}>",
+            1,
+        )
         key_value("To", args.to, 1)
 
         print()
@@ -492,7 +504,7 @@ def cmd_test(args):
 
         result = mailer.send(
             to=args.to,
-            subject=f"BOB Mailer Test - {datetime.utcnow().strftime('%Y-%m-%d %H:%M')}",
+            subject=f"BOB Mailer Test - {utc_now().strftime('%Y-%m-%d %H:%M')}",
             html=f"""
             <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 40px 20px;">
                 <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); padding: 30px; border-radius: 16px; text-align: center; color: white;">
@@ -508,8 +520,8 @@ def cmd_test(args):
 
                     <div style="background: #f3f4f6; padding: 20px; border-radius: 12px; margin: 20px 0;">
                         <p style="margin: 0; color: #6b7280;">
-                            <strong>Timestamp:</strong> {datetime.utcnow().isoformat()}<br>
-                            <strong>Version:</strong> 2.0.0
+                            <strong>Timestamp:</strong> {utc_now().isoformat()}<br>
+                            <strong>Version:</strong> {__version__}
                         </p>
                     </div>
                 </div>
@@ -558,10 +570,10 @@ def cmd_config(args):
     key_value("Log Level", settings.log_level, 1)
 
     print(f"\n{Colors.BOLD}ZeptoMail{Colors.RESET}")
-    key_value("API URL", settings.zepomail_api_url, 1)
-    key_value("From Email", settings.zepomail_from_email, 1)
-    key_value("From Name", settings.zepomail_from_name, 1)
-    api_status = f"{Colors.GREEN}Configured{Colors.RESET}" if settings.zepomail_api_key else f"{Colors.RED}Not Set{Colors.RESET}"
+    key_value("API URL", settings.zeptomail_api_url, 1)
+    key_value("From Email", settings.zeptomail_from_email, 1)
+    key_value("From Name", settings.zeptomail_from_name, 1)
+    api_status = f"{Colors.GREEN}Configured{Colors.RESET}" if settings.zeptomail_api_key else f"{Colors.RED}Not Set{Colors.RESET}"
     key_value("API Key", api_status, 1)
 
     print(f"\n{Colors.BOLD}Tracking{Colors.RESET}")
@@ -674,12 +686,12 @@ def cmd_scheduler(args):
     print()
 
     print(f"{Colors.DIM}Autonomous tasks:{Colors.RESET}")
-    print(f"  - Campaign auto-start (every 60s)")
-    print(f"  - Campaign completion check (every 5m)")
-    print(f"  - Job cleanup (every 1h)")
-    print(f"  - Bounce processing (every 5m)")
-    print(f"  - Health monitoring (every 60s)")
-    print(f"  - Stale job recovery (every 2m)")
+    print("  - Campaign auto-start (every 60s)")
+    print("  - Campaign completion check (every 5m)")
+    print("  - Job cleanup (every 1h)")
+    print("  - Bounce processing (every 5m)")
+    print("  - Health monitoring (every 60s)")
+    print("  - Stale job recovery (every 2m)")
     print()
 
     print(f"{Colors.DIM}Press Ctrl+C to stop{Colors.RESET}")
@@ -810,7 +822,7 @@ def cmd_health(args):
 
 
 # =============================================================================
-# Campaign Commands (v2.3.0)
+# Campaign Commands (v3.0.0)
 # =============================================================================
 
 def cmd_campaign(args):
@@ -878,7 +890,7 @@ def cmd_campaign(args):
             recipients=recipients
         )
 
-        success(f"Campaign created!")
+        success("Campaign created!")
         key_value("ID", campaign.id)
         key_value("Name", campaign.name)
         key_value("Status", campaign.status.value)
@@ -919,10 +931,10 @@ def cmd_campaign(args):
                 print(f"    - {v.name}: {v.type.value}")
 
         print(f"\n  {Colors.BOLD}Metrics{Colors.RESET}")
-        key_value("Sent", str(campaign.metrics_sent), 2)
-        key_value("Delivered", str(campaign.metrics_delivered), 2)
-        key_value("Opened", str(campaign.metrics_opened), 2)
-        key_value("Clicked", str(campaign.metrics_clicked), 2)
+        key_value("Sent", str(campaign.total_sent), 2)
+        key_value("Delivered", str(campaign.total_delivered), 2)
+        key_value("Opened", str(campaign.total_opened), 2)
+        key_value("Clicked", str(campaign.total_clicked), 2)
 
         print()
         return 0
@@ -937,7 +949,7 @@ def cmd_campaign(args):
 
         try:
             campaign = manager.start(args.campaign_id)
-            success(f"Campaign started!")
+            success("Campaign started!")
             key_value("Status", campaign.status.value)
             key_value("Started At", campaign.started_at)
             return 0
@@ -952,7 +964,7 @@ def cmd_campaign(args):
 
         try:
             campaign = manager.pause(args.campaign_id)
-            success(f"Campaign paused")
+            success("Campaign paused")
             return 0
         except Exception as e:
             error(f"Failed to pause: {e}")
@@ -965,7 +977,7 @@ def cmd_campaign(args):
 
         try:
             campaign = manager.resume(args.campaign_id)
-            success(f"Campaign resumed")
+            success("Campaign resumed")
             return 0
         except Exception as e:
             error(f"Failed to resume: {e}")
@@ -978,7 +990,7 @@ def cmd_campaign(args):
 
         try:
             manager.delete(args.campaign_id)
-            success(f"Campaign deleted")
+            success("Campaign deleted")
             return 0
         except Exception as e:
             error(f"Failed to delete: {e}")
@@ -995,10 +1007,7 @@ def cmd_campaign(args):
                 error(f"Campaign not found: {args.campaign_id}")
                 return 1
 
-            if campaign.recipients is None:
-                campaign.recipients = []
-            campaign.recipients.append(args.email)
-            manager._save(campaign)
+            manager.add_recipient(args.campaign_id, args.email)
 
             success(f"Added recipient: {args.email}")
             return 0
@@ -1014,7 +1023,7 @@ def cmd_campaign(args):
         try:
             variant_type = VariantType(args.variant_type)
         except ValueError:
-            error(f"Invalid variant type. Use: subject, content, sender, send_time")
+            error("Invalid variant type. Use: subject, content, sender, send_time")
             return 1
 
         try:
@@ -1124,7 +1133,7 @@ def main():
 
     # test
     p = subparsers.add_parser('test', help='Send test email')
-    p.add_argument('--to', '-t', default='recipient@example.com', help='Test recipient')
+    p.add_argument('--to', '-t', required=True, help='Approved test recipient')
 
     # config
     subparsers.add_parser('config', help='Show configuration')
@@ -1134,18 +1143,18 @@ def main():
 
     # api
     p = subparsers.add_parser('api', help='Start REST API server')
-    p.add_argument('--host', '-H', default='0.0.0.0', help='Host to bind')
-    p.add_argument('--port', '-p', type=int, default=8080, help='Port to listen on')
+    p.add_argument('--host', '-H', default=settings.api_host, help='Host to bind')
+    p.add_argument('--port', '-p', type=int, default=settings.api_port, help='Port to listen on')
 
     # health
     p = subparsers.add_parser('health', help='Show system health')
     p.add_argument('--detailed', '-d', action='store_true', help='Show detailed health info')
 
-    # scheduler (v2.2.0)
+    # scheduler (v3.0.0)
     p = subparsers.add_parser('scheduler', help='Start autonomous scheduler')
     p.add_argument('--interval', '-i', type=float, default=10.0, help='Tick interval (seconds)')
 
-    # audit (v2.2.0)
+    # audit (v3.0.0)
     p = subparsers.add_parser('audit', help='Show audit log')
     p.add_argument('--action', '-a', help='Filter by action (e.g., email.sent)')
     p.add_argument('--component', '-c', help='Filter by component')
@@ -1153,7 +1162,7 @@ def main():
     p.add_argument('--limit', '-l', type=int, default=50, help='Max entries to show')
     p.add_argument('--stats', action='store_true', help='Show stats summary')
 
-    # campaign (v2.3.0)
+    # campaign (v3.0.0)
     p = subparsers.add_parser('campaign', help='Manage campaigns')
     p.add_argument('action', choices=['list', 'create', 'show', 'start', 'pause', 'resume', 'delete', 'add-recipient', 'add-variant'],
                    help='Campaign action')

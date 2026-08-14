@@ -8,9 +8,10 @@ Comprehensive system health monitoring
 import time
 import socket
 import logging
-from datetime import datetime, timedelta
-from typing import Dict, Any, Optional, List
-from dataclasses import dataclass, asdict
+import re
+from urllib.parse import urlparse
+from typing import Any
+from dataclasses import dataclass
 from enum import Enum
 import threading
 import platform
@@ -24,6 +25,7 @@ except ImportError:
     HAS_PSUTIL = False
 
 from .config import settings
+from .time_utils import utc_iso
 
 logger = logging.getLogger(__name__)
 
@@ -43,10 +45,10 @@ class ComponentHealth:
     status: HealthStatus
     message: str = ""
     latency_ms: float = 0.0
-    details: Optional[Dict[str, Any]] = None
-    last_check: Optional[str] = None
+    details: dict[str, Any] | None = None
+    last_check: str | None = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "status": self.status.value,
@@ -64,10 +66,10 @@ class SystemHealth:
     version: str
     uptime_seconds: float
     timestamp: str
-    components: List[ComponentHealth]
-    system: Dict[str, Any]
+    components: list[ComponentHealth]
+    system: dict[str, Any]
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "status": self.status.value,
             "version": self.version,
@@ -93,9 +95,9 @@ class HealthMonitor:
 
     def __init__(self):
         self._start_time = time.time()
-        self._last_check: Optional[SystemHealth] = None
+        self._last_check: SystemHealth | None = None
         self._check_lock = threading.Lock()
-        self._alerts: List[Dict[str, Any]] = []
+        self._alerts: list[dict[str, Any]] = []
         logger.info("BOB Health Monitor initialized")
 
     @property
@@ -129,7 +131,7 @@ class HealthMonitor:
                     "path": db.db_path,
                     "wal_mode": True
                 },
-                last_check=datetime.utcnow().isoformat()
+                last_check=utc_iso()
             )
         except Exception as e:
             return ComponentHealth(
@@ -137,38 +139,45 @@ class HealthMonitor:
                 status=HealthStatus.UNHEALTHY,
                 message=f"Database error: {str(e)}",
                 latency_ms=(time.time() - start) * 1000,
-                last_check=datetime.utcnow().isoformat()
+                last_check=utc_iso()
             )
 
     def check_api(self) -> ComponentHealth:
-        """Check ZeptoMail API availability"""
+        """Check the configured provider without performing a live send."""
         start = time.time()
 
-        if not settings.zepomail_api_key:
-            return ComponentHealth(
-                name="api",
-                status=HealthStatus.UNHEALTHY,
-                message="API key not configured",
-                last_check=datetime.utcnow().isoformat()
-            )
-
         try:
-            # DNS resolution check for API host
-            api_host = settings.zepomail_api_url.replace("https://", "").split("/")[0]
-            socket.gethostbyname(api_host)
+            from .providers import get_provider
+
+            provider = get_provider()
+            readiness = provider.test_connection()
+            if not readiness.get("success", True):
+                return ComponentHealth(
+                    name="api",
+                    status=HealthStatus.UNHEALTHY,
+                    message="Provider configuration is not ready",
+                    details={"provider": settings.email_provider},
+                    last_check=utc_iso(),
+                )
+
+            endpoint = readiness.get("api_url") or readiness.get("endpoint")
+            api_host = urlparse(endpoint).hostname if endpoint else None
+            if api_host:
+                socket.gethostbyname(api_host)
 
             latency = (time.time() - start) * 1000
 
             return ComponentHealth(
                 name="api",
                 status=HealthStatus.HEALTHY,
-                message="ZeptoMail API reachable",
+                message=f"{settings.email_provider} provider is configured (live send not tested)",
                 latency_ms=latency,
                 details={
-                    "endpoint": settings.zepomail_api_url,
-                    "region": "India" if ".in" in api_host else "Global"
+                    "provider": settings.email_provider,
+                    "endpoint": endpoint,
+                    "api_key_set": readiness.get("api_key_set"),
                 },
-                last_check=datetime.utcnow().isoformat()
+                last_check=utc_iso()
             )
         except socket.gaierror as e:
             return ComponentHealth(
@@ -176,7 +185,16 @@ class HealthMonitor:
                 status=HealthStatus.UNHEALTHY,
                 message=f"API DNS resolution failed: {str(e)}",
                 latency_ms=(time.time() - start) * 1000,
-                last_check=datetime.utcnow().isoformat()
+                last_check=utc_iso()
+            )
+        except ValueError:
+            return ComponentHealth(
+                name="api",
+                status=HealthStatus.UNHEALTHY,
+                message="Provider configuration is not ready",
+                details={"provider": settings.email_provider},
+                latency_ms=(time.time() - start) * 1000,
+                last_check=utc_iso(),
             )
         except Exception as e:
             return ComponentHealth(
@@ -184,7 +202,7 @@ class HealthMonitor:
                 status=HealthStatus.DEGRADED,
                 message=f"API check warning: {str(e)}",
                 latency_ms=(time.time() - start) * 1000,
-                last_check=datetime.utcnow().isoformat()
+                last_check=utc_iso()
             )
 
     def check_queue(self) -> ComponentHealth:
@@ -224,7 +242,7 @@ class HealthMonitor:
                     "failed": failed,
                     "max_size": settings.max_queue_size
                 },
-                last_check=datetime.utcnow().isoformat()
+                last_check=utc_iso()
             )
         except Exception as e:
             return ComponentHealth(
@@ -232,7 +250,7 @@ class HealthMonitor:
                 status=HealthStatus.UNHEALTHY,
                 message=f"Queue error: {str(e)}",
                 latency_ms=(time.time() - start) * 1000,
-                last_check=datetime.utcnow().isoformat()
+                last_check=utc_iso()
             )
 
     def check_rate_limiter(self) -> ComponentHealth:
@@ -243,7 +261,7 @@ class HealthMonitor:
             limiter = get_rate_limiter()
 
             # Check if we're being rate limited (use per-second limit for quick check)
-            can_send = limiter.check_limit("second", settings.rate_limit_per_second, 1)
+            can_send = limiter.peek("second", settings.rate_limit_per_second)
 
             latency = (time.time() - start) * 1000
 
@@ -257,7 +275,7 @@ class HealthMonitor:
                     "per_minute": settings.rate_limit_per_minute,
                     "per_hour": settings.rate_limit_per_hour
                 },
-                last_check=datetime.utcnow().isoformat()
+                last_check=utc_iso()
             )
         except Exception as e:
             return ComponentHealth(
@@ -265,7 +283,7 @@ class HealthMonitor:
                 status=HealthStatus.DEGRADED,
                 message=f"Rate limiter warning: {str(e)}",
                 latency_ms=(time.time() - start) * 1000,
-                last_check=datetime.utcnow().isoformat()
+                last_check=utc_iso()
             )
 
     def check_templates(self) -> ComponentHealth:
@@ -289,7 +307,7 @@ class HealthMonitor:
                     "template_dir": str(tm.template_dir),
                     "templates": templates[:10]  # First 10
                 },
-                last_check=datetime.utcnow().isoformat()
+                last_check=utc_iso()
             )
         except Exception as e:
             return ComponentHealth(
@@ -297,14 +315,14 @@ class HealthMonitor:
                 status=HealthStatus.DEGRADED,
                 message=f"Template warning: {str(e)}",
                 latency_ms=(time.time() - start) * 1000,
-                last_check=datetime.utcnow().isoformat()
+                last_check=utc_iso()
             )
 
     # =========================================================================
     # System Resources
     # =========================================================================
 
-    def get_system_info(self) -> Dict[str, Any]:
+    def get_system_info(self) -> dict[str, Any]:
         """Get system resource information"""
         import os
 
@@ -395,7 +413,7 @@ class HealthMonitor:
                 status=overall_status,
                 version=__version__,
                 uptime_seconds=self.uptime,
-                timestamp=datetime.utcnow().isoformat(),
+                timestamp=utc_iso(),
                 components=components,
                 system=self.get_system_info() if detailed else {}
             )
@@ -407,7 +425,7 @@ class HealthMonitor:
 
             return health
 
-    def quick_check(self) -> Dict[str, str]:
+    def quick_check(self) -> dict[str, str]:
         """
         Quick liveness check (for k8s probes)
 
@@ -416,10 +434,10 @@ class HealthMonitor:
         """
         return {
             "status": "ok",
-            "timestamp": datetime.utcnow().isoformat()
+            "timestamp": utc_iso()
         }
 
-    def readiness_check(self) -> Dict[str, Any]:
+    def readiness_check(self) -> dict[str, Any]:
         """
         Readiness check (for k8s probes)
 
@@ -460,7 +478,7 @@ class HealthMonitor:
             "level": level,
             "component": component,
             "message": message,
-            "timestamp": datetime.utcnow().isoformat()
+            "timestamp": utc_iso()
         }
 
         self._alerts.append(alert)
@@ -471,7 +489,7 @@ class HealthMonitor:
 
         logger.warning(f"Health alert [{level}] {component}: {message}")
 
-    def get_alerts(self, limit: int = 20) -> List[Dict[str, Any]]:
+    def get_alerts(self, limit: int = 20) -> list[dict[str, Any]]:
         """Get recent alerts"""
         return self._alerts[-limit:]
 
@@ -492,24 +510,24 @@ class MetricsCollector:
     """
 
     def __init__(self):
-        self._counters: Dict[str, int] = {}
-        self._gauges: Dict[str, float] = {}
-        self._histograms: Dict[str, List[float]] = {}
+        self._counters: dict[str, int] = {}
+        self._gauges: dict[str, float] = {}
+        self._histograms: dict[str, list[float]] = {}
         self._lock = threading.Lock()
 
-    def increment(self, name: str, value: int = 1, labels: Dict = None):
+    def increment(self, name: str, value: int = 1, labels: dict = None):
         """Increment a counter"""
         key = self._make_key(name, labels)
         with self._lock:
             self._counters[key] = self._counters.get(key, 0) + value
 
-    def gauge(self, name: str, value: float, labels: Dict = None):
+    def gauge(self, name: str, value: float, labels: dict = None):
         """Set a gauge value"""
         key = self._make_key(name, labels)
         with self._lock:
             self._gauges[key] = value
 
-    def observe(self, name: str, value: float, labels: Dict = None):
+    def observe(self, name: str, value: float, labels: dict = None):
         """Record a histogram observation"""
         key = self._make_key(name, labels)
         with self._lock:
@@ -520,18 +538,26 @@ class MetricsCollector:
             if len(self._histograms[key]) > 1000:
                 self._histograms[key] = self._histograms[key][-1000:]
 
-    def _make_key(self, name: str, labels: Dict = None) -> str:
+    def _make_key(self, name: str, labels: dict = None) -> str:
         """Create metric key with labels"""
+        if not re.fullmatch(r"[a-zA-Z_:][a-zA-Z0-9_:]*", name):
+            raise ValueError(f"Invalid Prometheus metric name: {name!r}")
         if not labels:
             return name
-        label_str = ",".join(f'{k}="{v}"' for k, v in sorted(labels.items()))
+        normalized = []
+        for label_name, label_value in sorted(labels.items()):
+            if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", label_name):
+                raise ValueError(f"Invalid Prometheus label name: {label_name!r}")
+            escaped = str(label_value).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+            normalized.append(f'{label_name}="{escaped}"')
+        label_str = ",".join(normalized)
         return f"{name}{{{label_str}}}"
 
     def export_prometheus(self) -> str:
         """Export metrics in Prometheus format"""
         lines = [
             "# BOB Mailer Metrics",
-            f"# Generated at {datetime.utcnow().isoformat()}",
+            f"# Generated at {utc_iso()}",
             ""
         ]
 
@@ -553,7 +579,7 @@ class MetricsCollector:
 
         return "\n".join(lines)
 
-    def export_json(self) -> Dict[str, Any]:
+    def export_json(self) -> dict[str, Any]:
         """Export metrics as JSON"""
         with self._lock:
             return {
@@ -569,7 +595,7 @@ class MetricsCollector:
                     }
                     for k, v in self._histograms.items()
                 },
-                "timestamp": datetime.utcnow().isoformat()
+                "timestamp": utc_iso()
             }
 
 
@@ -577,8 +603,8 @@ class MetricsCollector:
 # Global Instances
 # =============================================================================
 
-_health_monitor: Optional[HealthMonitor] = None
-_metrics_collector: Optional[MetricsCollector] = None
+_health_monitor: HealthMonitor | None = None
+_metrics_collector: MetricsCollector | None = None
 
 
 def get_health_monitor() -> HealthMonitor:

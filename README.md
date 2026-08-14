@@ -1,347 +1,186 @@
-# BOB Mailer v2.3.0 Beta
+# BOB Mailer v3.0.0 — Stithaprajna
 
-> **Break Ordinary Boundaries**
->
-> Enterprise-Grade Autonomous Email System
->
-> *"न हि ज्ञानेन सदृशं पवित्रमिह विद्यते"*
->
-> Dedicated to: Surendra Singh Chouhan
-> Philosophy: Nishkaam Karma Yoga (Selfless Service)
+**BOB = Break Ordinary Boundaries.**
 
----
+BOB Mailer is a local-first, agent-first email delivery system. It separates
+request acceptance, durable queueing, provider submission, delivery events,
+campaign state, and operational evidence. The default adapter is ZeptoMail;
+the application resolves providers through a small registry so delivery
+integrations do not leak into queue or campaign code.
 
-## Overview
+This repository is the v3.0.0 August 2026 line. The code and tests prove local
+contracts. A successful live send, verified sender domain, DNS, provider
+limits, webhook reachability, and production deployment remain operational
+gates until explicitly tested with configured credentials.
 
-**BOB Mailer** is an enterprise-grade autonomous email system built for scale and reliability. It provides a complete solution for email delivery, queue management, campaign handling, analytics, and more.
+## What v3 establishes
 
-### Key Features
+- Python 3.14 runtime target with an exact `uv.lock` resolution.
+- SQLite persistence with WAL, foreign keys, migrations, atomic worker claims,
+  leases, stale-job recovery, retries, and bounded queue capacity.
+- Aware UTC timestamps with legacy-naive timestamp migration handling.
+- Provider-neutral `EmailProvider` contract and registry; ZeptoMail is the
+  currently implemented adapter.
+- Input validation and sanitization at send, queue, campaign, template, and
+  webhook boundaries.
+- Authenticated operational API with request IDs, body limits, loopback
+  default binding, CORS allowlisting, and public liveness/version probes.
+- ZeptoMail `producer-signature` verification with timestamp freshness,
+  HMAC-SHA256, replay receipt deduplication, and nested payload normalization.
+- Campaign persistence, variant serialization, monotonic recipient states,
+  cancellation boundaries, and sample-size-aware A/B confidence calculation.
+- Regression coverage for the above invariants plus the legacy compatibility
+  smoke suite.
 
-- **Queue-based Processing** - SQLite-backed job queue with priorities
-- **Automatic Retries** - Exponential backoff for failed deliveries
-- **Rate Limiting** - Token bucket algorithm prevents API throttling
-- **Batch Sending** - Efficient bulk email delivery
-- **Template Support** - Markdown/HTML templates with personalization
-- **Worker Daemon** - Background processing with graceful shutdown
-- **Campaign Management** - Full campaign system with A/B testing
-- **Analytics & Metrics** - Email tracking and Prometheus-compatible metrics
-- **Health Monitoring** - System health checks and K8s probes
-- **REST API** - Complete API server (no external dependencies)
-- **Webhook Handler** - Process delivery events from ZeptoMail
-- **Beautiful CLI** - Colorful command-line interface
+## First principles
 
-### v2.2.0 Autonomous Features
+The delivery lifecycle is explicit:
 
-- **Autonomous Scheduler** - Self-operating campaign execution and cleanup
-- **Self-Healing Worker** - Automatic stale job recovery
-- **Bounce Processing** - Automatic suppression list management
-- **Campaign Auto-Complete** - Detects and marks completed campaigns
-- **Audit Logging** - Comprehensive trail of all operations
-- **Input Sanitization** - Security at all entry points
-
-### v2.3.0 Beta Features
-
-- **Fixed Scheduler Bugs** - Datetime parsing and database connection issues resolved
-- **Fixed Health Monitor** - Database and rate limiter checks now work correctly
-- **Bounce Suppression Integration** - Worker now checks suppression list before sending
-- **Full Campaign CLI** - Complete CLI for campaign management (list, create, show, start, pause, resume, delete, add-recipient, add-variant)
-
----
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                    BOB MAILER v2.0 ULTIMATE ARCHITECTURE                     │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│   ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐               │
-│   │   CLI    │   │   API    │   │ WEBHOOKS │   │ CAMPAIGNS│               │
-│   │ (cli.py) │   │ (api.py) │   │(webhooks)│   │(campaigns│               │
-│   └────┬─────┘   └────┬─────┘   └────┬─────┘   └────┬─────┘               │
-│        │              │              │              │                       │
-│        └──────────────┴──────────────┴──────────────┘                       │
-│                              │                                              │
-│                              ▼                                              │
-│   ┌──────────────────────────────────────────────────────────────────┐     │
-│   │                         CORE LAYER                                │     │
-│   │  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────────────┐ │     │
-│   │  │  QUEUE   │  │  SENDER  │  │  WORKER  │  │    ANALYTICS     │ │     │
-│   │  │(queue.py)│  │(sender.py│  │(worker.py│  │  (analytics.py)  │ │     │
-│   │  └────┬─────┘  └────┬─────┘  └────┬─────┘  └────────┬─────────┘ │     │
-│   └───────┼─────────────┼─────────────┼─────────────────┼───────────┘     │
-│           │             │             │                 │                   │
-│           └─────────────┴─────────────┴─────────────────┘                   │
-│                              │                                              │
-│                              ▼                                              │
-│   ┌──────────────────────────────────────────────────────────────────┐     │
-│   │                       DATA LAYER                                  │     │
-│   │  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────────────┐ │     │
-│   │  │ DATABASE │  │TEMPLATES │  │VALIDATORS│  │   EXCEPTIONS     │ │     │
-│   │  │ (SQLite) │  │(Markdown)│  │  (RFC)   │  │  (Error Codes)   │ │     │
-│   │  └──────────┘  └──────────┘  └──────────┘  └──────────────────┘ │     │
-│   └──────────────────────────────────────────────────────────────────┘     │
-│                              │                                              │
-│                              ▼                                              │
-│                     ┌──────────────┐                                        │
-│                     │  ZEPTOMAIL   │                                        │
-│                     │  API (.in)   │                                        │
-│                     └──────────────┘                                        │
-│                                                                             │
-└─────────────────────────────────────────────────────────────────────────────┘
+```text
+accepted → pending/scheduled → processing(leased) → submitted
+        → delivered/opened/clicked/bounced/complained
+        ↘ failed/cancelled
 ```
 
----
+The durable queue gives at-least-once local processing. A lease prevents two
+workers from claiming the same pending job at once; it does not make an
+external provider request magically exactly-once. Use a stable
+`client_reference` and provider-supported idempotency when an adapter offers
+it. ZeptoMail submission and webhook receipt are therefore recorded as
+separate facts.
 
-## Quick Start
+## Install and verify
 
-### Installation
+The reproducible path uses [uv](https://github.com/astral-sh/uv):
 
 ```bash
-# Clone repository
-git clone https://github.com/MirchiBada/BOB-Mailer.git
-cd BOB-Mailer
+uv sync --extra dev
+uv run pytest -q
+uv run ruff check src tests
+```
 
-# Install dependencies
-pip install -r requirements.txt
+The package also exposes a CLI entry point after installation:
 
-# Configure
+```bash
+uv run bob-mailer --help
+```
+
+`pip install -r requirements.txt` remains available for environments that do
+not use uv, but the lockfile is the release reproducibility boundary.
+
+## Configuration
+
+Copy the example file and keep the real file untracked:
+
+```bash
 cp .env.example .env
-# Edit .env with your ZeptoMail API key
 ```
 
-### Configuration
+Canonical provider variables are:
 
-```bash
-# Required environment variables
-ZEPOMAIL_API_KEY=your_api_key_here
-ZEPOMAIL_FROM_EMAIL=your-sender@domain.com
+```dotenv
+EMAIL_PROVIDER=zeptomail
+ZEPTOMAIL_API_KEY=your_send_mail_token
+ZEPTOMAIL_FROM_EMAIL=sender@yourdomain.com
+ZEPTOMAIL_FROM_NAME=BOB Mailer
+ZEPTOMAIL_API_URL=https://api.zeptomail.in/v1.1/email
 ```
 
-### Basic Usage
+`ZEPOMAIL_*` (the historical misspelling) is accepted as a migration alias,
+but new deployments should use `ZEPTOMAIL_*`. Do not paste tokens into source,
+tests, logs, commits, or chat. The API defaults to loopback and requires an
+API token for operational routes:
+
+```dotenv
+API_AUTH_REQUIRED=true
+API_AUTH_TOKEN=replace-with-a-long-random-token
+API_HOST=127.0.0.1
+API_PORT=8080
+```
+
+The webhook server requires a provider signature by default. Configure the
+webhook authentication secret only in the local secret store/environment.
+
+## Use the system
 
 ```python
-from src import send, enqueue, start_worker
+from src import enqueue, get_provider, send
 
-# Send email immediately
+# Immediate provider submission; requires configured credentials.
 result = send(
     to="user@example.com",
-    subject="Hello from BOB!",
-    html="<h1>Welcome!</h1><p>Your account is ready.</p>"
+    subject="Hello from BOB",
+    html="<p>Your message is ready.</p>",
 )
 
-# Or queue for background processing
+# Durable local queue; a worker submits it later.
 job = enqueue(
     to="user@example.com",
-    subject="Hello from BOB!",
-    html="<h1>Welcome!</h1>",
-    priority=3  # HIGH priority
+    subject="Queued message",
+    html="<p>Queued safely.</p>",
+    client_reference="example-123",
 )
 
-# Start worker (run in separate terminal)
-start_worker()
+# Resolve the configured provider without coupling application code to it.
+provider = get_provider()
 ```
 
-### CLI Usage
+Useful commands:
 
 ```bash
-# Send test email
-python -m src.cli test --to your@email.com
-
-# Send immediately
-python -m src.cli send --to user@example.com --subject "Hi" --html "<h1>Hello</h1>"
-
-# Queue for worker
-python -m src.cli enqueue --to user@example.com --subject "Hi" --priority high
-
-# Start background worker
-python -m src.cli worker
-
-# Start REST API server
-python -m src.cli api --port 8080
-
-# Show system health
-python -m src.cli health --detailed
-
-# Show statistics
-python -m src.cli stats
-
-# Show analytics
-python -m src.cli analytics
-
-# Show configuration
-python -m src.cli config
-
-# Start autonomous scheduler (v2.2.0)
-python -m src.cli scheduler
-
-# View audit log (v2.2.0)
-python -m src.cli audit --stats
+uv run bob-mailer config
+uv run bob-mailer health --detailed
+uv run bob-mailer enqueue --to user@example.com --subject "Hi" --html "<p>Hello</p>"
+uv run bob-mailer worker
+uv run bob-mailer api --host 127.0.0.1 --port 8080
+uv run bob-mailer scheduler
+uv run bob-mailer campaign list
 ```
 
-### API Server
+The API exposes `/api/health/live`, `/api/health/ready`, `/api/version`,
+authenticated send/queue/analytics/campaign routes, and signed webhook
+ingress at `/api/webhooks/zeptomail`.
 
-```python
-from src import start_api
+## Repository map
 
-# Start REST API server
-start_api(port=8080)
-
-# Or via CLI
-# python -m src.cli api --port 8080
+```text
+src/
+  api.py         authenticated HTTP boundary and JSON contracts
+  campaigns.py   campaign lifecycle, variants, recipient state
+  config.py      environment-backed settings and migration aliases
+  database.py    SQLite schema, repositories, leases, rate limits
+  providers.py   provider protocol, registry, lazy adapter resolution
+  queue.py       validation-aware durable queue
+  sanitize.py    boundary sanitization
+  sender.py      ZeptoMail adapter
+  templates.py   strict, traversal-safe template rendering
+  webhooks.py    signed provider events and receipt idempotency
+  worker.py      leased queue worker and suppression checks
+tests/
+  test_mailer.py         compatibility smoke suite
+  test_v3_contracts.py   v3 invariant and security regression suite
+docs/
+  V3-ARCHITECTURE-RESEARCH.md  research, competition, and upgrade boundary
 ```
 
-API Endpoints:
-- `GET /api/health` - Health check
-- `GET /api/version` - Version info
-- `POST /api/send` - Send email
-- `POST /api/queue/enqueue` - Queue email
-- `GET /api/queue/stats` - Queue statistics
-- `GET /api/analytics` - Analytics data
-- `GET /api/metrics` - Prometheus metrics
+## Scope and competition
 
----
+The v3 research compares BOB Mailer with provider APIs and adjacent systems:
+ZeptoMail, Resend, Postmark, Amazon SES, Mailgun, listmonk, Novu, Mautic,
+Hyvor Relay, Celery, and Temporal. The resulting decision is deliberately
+small: adopt the provider contract, stable references, signed webhooks, and
+reproducible Python tooling; do not import a broker, workflow engine, or
+marketing suite until a measured workload requires it.
 
-## Project Structure
+The names “Invoke 0” and “Email 0” were not treated as precise competitors:
+they can refer to unrelated products. The exact repository or URL is required
+before making a product comparison.
 
-```
-BOB-Mailer/
-├── src/                       # Main source code (~9,000 lines)
-│   ├── __init__.py            # Package exports
-│   ├── config.py              # Configuration (Pydantic)
-│   ├── database.py            # SQLite database
-│   ├── queue.py               # Email queue system
-│   ├── sender.py              # ZeptoMailer
-│   ├── worker.py              # Background worker
-│   ├── templates.py           # Template manager
-│   ├── cli.py                 # CLI interface
-│   ├── api.py                 # REST API server
-│   ├── exceptions.py          # Exception hierarchy
-│   ├── validators.py          # Email validation
-│   ├── analytics.py           # Metrics tracking
-│   ├── health.py              # Health monitoring
-│   ├── preview.py             # Email preview
-│   ├── campaigns.py           # Campaign management
-│   ├── webhooks.py            # Webhook handler
-│   ├── scheduler.py           # Autonomous scheduler (v2.2.0)
-│   ├── audit.py               # Audit logging (v2.2.0)
-│   └── sanitize.py            # Input sanitization (v2.2.0)
-├── tests/
-│   └── test_mailer.py         # Test suite (17 tests)
-├── docs/                      # Documentation
-├── templates/                 # Email templates
-├── requirements.txt           # Dependencies
-├── .env.example               # Environment template
-├── CLAUDE.md                  # AI assistant guide
-└── README.md                  # This file
-```
-
----
-
-## Testing
-
-```bash
-# Run comprehensive test suite (17 tests)
-python tests/test_mailer.py
-
-# Output:
-# ======================================================================
-#   BOB Mailer - Test Suite v2.0 Ultimate
-#   Break Ordinary Boundaries
-#   Republic Day Edition - 26 January 2026
-# ======================================================================
-# ...
-# Total: 17/17 tests passed (100.0%)
-# ✓ All tests passed! BOB Mailer v2.0 Ultimate is ready!
-```
-
----
-
-## Campaign Management
-
-```python
-from src import get_campaign_manager, VariantType
-
-manager = get_campaign_manager()
-
-# Create campaign
-campaign = manager.create(
-    name="Weekly Newsletter",
-    subject="Weekly Update",
-    html_content="<h1>This Week at BOB</h1>...",
-    recipients=["user1@example.com", "user2@example.com"]
-)
-
-# Add A/B test variant
-manager.add_variant(
-    campaign.id,
-    name="Subject B",
-    variant_type=VariantType.SUBJECT,
-    value="Special Edition: Weekly Update"
-)
-
-# Start campaign
-manager.start(campaign.id)
-
-# Get results
-results = manager.calculate_ab_results(campaign.id)
-print(f"Winner: {results['winner']['name']}")
-```
-
----
-
-## Environment Variables
-
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `ZEPOMAIL_API_KEY` | Yes | - | ZeptoMail API Token |
-| `ZEPOMAIL_FROM_EMAIL` | No | noreply@example.com | Sender email |
-| `ZEPOMAIL_FROM_NAME` | No | BOB Mailer | Sender name |
-| `ZEPOMAIL_API_URL` | No | https://api.zeptomail.in/v1.1/email | API endpoint |
-| `RATE_LIMIT_PER_SECOND` | No | 10 | Rate limit per second |
-| `RATE_LIMIT_PER_MINUTE` | No | 100 | Rate limit per minute |
-| `MAX_RETRIES` | No | 3 | Retry attempts |
-| `RETRY_DELAY` | No | 1.0 | Base retry delay (seconds) |
-
----
-
-## Philosophy
-
-> *"कर्मण्येवाधिकारस्ते मा फलेषु कदाचन"*
-> "You have the right to action alone, never to its fruits"
-
-This project follows **Nishkaam Karma Yoga**:
-- Selfless service
-- Quality communication
-- Ethical email practices
-- Transparent opt-in/opt-out
-
----
-
-## Technical Notes
-
-1. **ZeptoMail India Region** - Uses `api.zeptomail.in` (not .com)
-2. **No Redis Required** - SQLite handles everything
-3. **No External Dependencies** for API - Uses Python's http.server
-4. **Graceful Shutdown** - Worker handles SIGINT/SIGTERM
-
----
+See [the v3 research record](docs/V3-ARCHITECTURE-RESEARCH.md) for source
+links, trade-offs, and the explicit operational gates.
 
 ## License
 
-MIT License - See LICENSE file for details
-
----
-
-## Contact
-
-- **Dedicated to**: Surendra Singh Chouhan
-- **Lead Developer**: Divyanshu Singh Chouhan
-- **Repository**: https://github.com/MirchiBada/BOB-Mailer
-
----
+MIT. See [LICENSE](LICENSE).
 
 **जय श्रीकृष्ण!**
-
-*Version: 2.3.0 Beta*
-*Last Updated: 26 January 2026*

@@ -4,9 +4,9 @@ Dear {{name}},
 
 {{message}}
 
-{{#if action_url}}
+{% if action_url|default(false) %}
 [{{action_text}}]({{action_url}})
-{{/if action_url}}
+{% endif %}
 
 ---
 

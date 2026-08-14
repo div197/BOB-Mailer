@@ -7,14 +7,15 @@ Comprehensive email analytics and metrics tracking
 
 import json
 import sqlite3
-from datetime import datetime, timedelta
-from typing import Dict, Any, List, Optional
+from datetime import timedelta
+from typing import Any
 from dataclasses import dataclass, asdict
 from contextlib import contextmanager
 import threading
 import logging
 
 from .config import settings
+from .time_utils import utc_iso, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +28,9 @@ class EmailMetrics:
     total_opened: int = 0
     total_clicked: int = 0
     total_bounced: int = 0
+    total_soft_bounced: int = 0
     total_complained: int = 0
+    total_unsubscribed: int = 0
     total_failed: int = 0
 
     @property
@@ -50,7 +53,7 @@ class EmailMetrics:
         """Percentage of emails bounced"""
         return (self.total_bounced / self.total_sent * 100) if self.total_sent > 0 else 0
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             **asdict(self),
             "delivery_rate": round(self.delivery_rate, 2),
@@ -112,7 +115,11 @@ class Analytics:
         opened INTEGER DEFAULT 0,
         clicked INTEGER DEFAULT 0,
         bounced INTEGER DEFAULT 0,
+        soft_bounced INTEGER DEFAULT 0,
         complained INTEGER DEFAULT 0,
+        unsubscribed INTEGER DEFAULT 0,
+        deferred INTEGER DEFAULT 0,
+        dropped INTEGER DEFAULT 0,
         failed INTEGER DEFAULT 0,
         unique_opens INTEGER DEFAULT 0,
         unique_clicks INTEGER DEFAULT 0
@@ -128,10 +135,30 @@ class Analytics:
         opened INTEGER DEFAULT 0,
         clicked INTEGER DEFAULT 0,
         bounced INTEGER DEFAULT 0,
+        soft_bounced INTEGER DEFAULT 0,
+        complained INTEGER DEFAULT 0,
+        unsubscribed INTEGER DEFAULT 0,
+        deferred INTEGER DEFAULT 0,
+        dropped INTEGER DEFAULT 0,
         failed INTEGER DEFAULT 0,
         metadata TEXT
     );
     """
+
+    EVENT_COLUMNS = {
+        "sent": "sent",
+        "delivered": "delivered",
+        "opened": "opened",
+        "clicked": "clicked",
+        "bounced": "bounced",
+        "hard_bounced": "bounced",
+        "soft_bounced": "soft_bounced",
+        "complained": "complained",
+        "unsubscribed": "unsubscribed",
+        "deferred": "deferred",
+        "dropped": "dropped",
+        "failed": "failed",
+    }
 
     def __init__(self, db_path: str = None):
         """Initialize analytics engine"""
@@ -144,7 +171,17 @@ class Analytics:
         """Initialize analytics tables"""
         with self._connection() as conn:
             conn.executescript(self.SCHEMA)
+            self._ensure_columns(conn)
             conn.commit()
+
+    @staticmethod
+    def _ensure_columns(conn):
+        """Add v3 event aggregate columns to an existing analytics database."""
+        for table in ("analytics_daily", "campaign_metrics"):
+            columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            for name in ("soft_bounced", "unsubscribed", "deferred", "dropped"):
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} INTEGER DEFAULT 0")
 
     @contextmanager
     def _connection(self):
@@ -168,7 +205,7 @@ class Analytics:
         job_id: str = None,
         campaign_id: str = None,
         recipient: str = None,
-        metadata: Dict = None
+        metadata: dict = None
     ):
         """
         Track an email event
@@ -180,7 +217,12 @@ class Analytics:
             recipient: Recipient email
             metadata: Additional metadata
         """
-        timestamp = datetime.utcnow().isoformat()
+        event_type = str(event_type or "").strip().lower()
+        column = self.EVENT_COLUMNS.get(event_type)
+        if not column:
+            raise ValueError(f"Unsupported analytics event type: {event_type}")
+
+        timestamp = utc_iso()
         date = timestamp[:10]
 
         with self._connection() as conn:
@@ -192,17 +234,17 @@ class Analytics:
 
             # Update daily aggregate
             conn.execute(f"""
-                INSERT INTO analytics_daily (date, {event_type})
+                INSERT INTO analytics_daily (date, {column})
                 VALUES (?, 1)
-                ON CONFLICT(date) DO UPDATE SET {event_type} = {event_type} + 1
+                ON CONFLICT(date) DO UPDATE SET {column} = {column} + 1
             """, (date,))
 
             # Update campaign metrics if applicable
             if campaign_id:
                 conn.execute(f"""
-                    INSERT INTO campaign_metrics (campaign_id, {event_type})
+                    INSERT INTO campaign_metrics (campaign_id, {column})
                     VALUES (?, 1)
-                    ON CONFLICT(campaign_id) DO UPDATE SET {event_type} = {event_type} + 1
+                    ON CONFLICT(campaign_id) DO UPDATE SET {column} = {column} + 1
                 """, (campaign_id,))
 
             conn.commit()
@@ -217,7 +259,7 @@ class Analytics:
         """Track email delivered"""
         self.track_event("delivered", job_id=job_id, recipient=recipient, campaign_id=campaign_id)
 
-    def track_opened(self, job_id: str, recipient: str = None, campaign_id: str = None, metadata: Dict = None):
+    def track_opened(self, job_id: str, recipient: str = None, campaign_id: str = None, metadata: dict = None):
         """Track email opened"""
         self.track_event("opened", job_id=job_id, recipient=recipient, campaign_id=campaign_id, metadata=metadata)
 
@@ -228,7 +270,9 @@ class Analytics:
 
     def track_bounced(self, job_id: str, recipient: str = None, campaign_id: str = None, bounce_type: str = None):
         """Track email bounced"""
-        self.track_event("bounced", job_id=job_id, recipient=recipient, campaign_id=campaign_id,
+        normalized_type = str(bounce_type or "").lower()
+        event_type = "soft_bounced" if "soft" in normalized_type else "bounced"
+        self.track_event(event_type, job_id=job_id, recipient=recipient, campaign_id=campaign_id,
                          metadata={"bounce_type": bounce_type} if bounce_type else None)
 
     def track_failed(self, job_id: str, recipient: str = None, campaign_id: str = None, error: str = None):
@@ -250,7 +294,7 @@ class Analytics:
         Returns:
             EmailMetrics object
         """
-        cutoff = (datetime.utcnow() - timedelta(days=days)).strftime('%Y-%m-%d')
+        cutoff = (utc_now() - timedelta(days=days)).strftime('%Y-%m-%d')
 
         with self._connection() as conn:
             row = conn.execute("""
@@ -260,7 +304,9 @@ class Analytics:
                     COALESCE(SUM(opened), 0) as total_opened,
                     COALESCE(SUM(clicked), 0) as total_clicked,
                     COALESCE(SUM(bounced), 0) as total_bounced,
+                    COALESCE(SUM(soft_bounced), 0) as total_soft_bounced,
                     COALESCE(SUM(complained), 0) as total_complained,
+                    COALESCE(SUM(unsubscribed), 0) as total_unsubscribed,
                     COALESCE(SUM(failed), 0) as total_failed
                 FROM analytics_daily
                 WHERE date >= ?
@@ -273,13 +319,15 @@ class Analytics:
                     total_opened=row['total_opened'],
                     total_clicked=row['total_clicked'],
                     total_bounced=row['total_bounced'],
+                    total_soft_bounced=row['total_soft_bounced'],
                     total_complained=row['total_complained'],
+                    total_unsubscribed=row['total_unsubscribed'],
                     total_failed=row['total_failed']
                 )
 
             return EmailMetrics()
 
-    def get_daily_metrics(self, days: int = 7) -> List[Dict[str, Any]]:
+    def get_daily_metrics(self, days: int = 7) -> list[dict[str, Any]]:
         """
         Get daily metrics time series
 
@@ -289,7 +337,7 @@ class Analytics:
         Returns:
             List of daily metric dicts
         """
-        cutoff = (datetime.utcnow() - timedelta(days=days)).strftime('%Y-%m-%d')
+        cutoff = (utc_now() - timedelta(days=days)).strftime('%Y-%m-%d')
 
         with self._connection() as conn:
             rows = conn.execute("""
@@ -300,7 +348,7 @@ class Analytics:
 
             return [dict(row) for row in rows]
 
-    def get_hourly_metrics(self, hours: int = 24) -> List[Dict[str, Any]]:
+    def get_hourly_metrics(self, hours: int = 24) -> list[dict[str, Any]]:
         """
         Get hourly metrics from events
 
@@ -310,7 +358,7 @@ class Analytics:
         Returns:
             List of hourly metric dicts
         """
-        cutoff = (datetime.utcnow() - timedelta(hours=hours)).isoformat()
+        cutoff = (utc_now() - timedelta(hours=hours)).isoformat()
 
         with self._connection() as conn:
             rows = conn.execute("""
@@ -329,12 +377,18 @@ class Analytics:
             for row in rows:
                 hour = row['hour']
                 if hour not in hourly:
-                    hourly[hour] = {'hour': hour, 'sent': 0, 'delivered': 0, 'opened': 0, 'clicked': 0, 'bounced': 0, 'failed': 0}
-                hourly[hour][row['event_type']] = row['count']
+                    hourly[hour] = {
+                        'hour': hour, 'sent': 0, 'delivered': 0, 'opened': 0,
+                        'clicked': 0, 'bounced': 0, 'soft_bounced': 0,
+                        'complained': 0, 'unsubscribed': 0, 'failed': 0,
+                    }
+                metric_name = self.EVENT_COLUMNS.get(row['event_type'], row['event_type'])
+                if metric_name in hourly[hour]:
+                    hourly[hour][metric_name] += row['count']
 
             return list(hourly.values())
 
-    def get_campaign_metrics(self, campaign_id: str) -> Optional[Dict[str, Any]]:
+    def get_campaign_metrics(self, campaign_id: str) -> dict[str, Any] | None:
         """
         Get metrics for a specific campaign
 
@@ -363,7 +417,7 @@ class Analytics:
 
             return None
 
-    def get_top_campaigns(self, limit: int = 10) -> List[Dict[str, Any]]:
+    def get_top_campaigns(self, limit: int = 10) -> list[dict[str, Any]]:
         """
         Get top performing campaigns by volume
 
@@ -382,7 +436,7 @@ class Analytics:
 
             return [dict(row) for row in rows]
 
-    def get_summary(self) -> Dict[str, Any]:
+    def get_summary(self) -> dict[str, Any]:
         """
         Get comprehensive analytics summary
 
@@ -415,7 +469,7 @@ class Analytics:
         Returns:
             Number of deleted events
         """
-        cutoff = (datetime.utcnow() - timedelta(days=days)).isoformat()
+        cutoff = (utc_now() - timedelta(days=days)).isoformat()
 
         with self._connection() as conn:
             cursor = conn.execute("""
@@ -426,7 +480,7 @@ class Analytics:
 
 
 # Global analytics instance
-_analytics: Optional[Analytics] = None
+_analytics: Analytics | None = None
 
 
 def get_analytics() -> Analytics:

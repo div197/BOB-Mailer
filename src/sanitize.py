@@ -11,9 +11,8 @@ Comprehensive input sanitization for all entry points:
 """
 
 import re
-import html
 import logging
-from typing import List, Dict, Any, Optional, Tuple
+from typing import Any
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -56,8 +55,8 @@ class SanitizeResult:
     """Result of sanitization"""
     valid: bool
     value: Any
-    errors: List[str]
-    warnings: List[str]
+    errors: list[str]
+    warnings: list[str]
 
     def __bool__(self):
         return self.valid
@@ -79,11 +78,16 @@ def sanitize_email(email: str) -> SanitizeResult:
     errors = []
     warnings = []
 
-    if not email:
+    if not isinstance(email, str) or not email:
         return SanitizeResult(False, None, ["Email is required"], [])
 
     # Strip and lowercase
     cleaned = email.strip().lower()
+
+    # Reject control characters instead of silently deleting them. Silent
+    # deletion can turn an attacker-controlled value into a different address.
+    if any(not character.isprintable() or character.isspace() for character in cleaned):
+        return SanitizeResult(False, None, ["Email contains invalid whitespace or control characters"], warnings)
 
     # Check length
     if len(cleaned) > MAX_EMAIL_LENGTH:
@@ -108,11 +112,14 @@ def sanitize_email(email: str) -> SanitizeResult:
     return SanitizeResult(True, cleaned, errors, warnings)
 
 
-def sanitize_email_list(emails: List[str]) -> SanitizeResult:
+def sanitize_email_list(emails: list[str]) -> SanitizeResult:
     """Sanitize a list of emails"""
     errors = []
     warnings = []
     valid_emails = []
+
+    if isinstance(emails, str):
+        emails = [emails]
 
     if not emails:
         return SanitizeResult(False, [], ["At least one email is required"], [])
@@ -144,7 +151,7 @@ def sanitize_email_list(emails: List[str]) -> SanitizeResult:
     if len(unique_emails) < len(valid_emails):
         warnings.append(f"Removed {len(valid_emails) - len(unique_emails)} duplicate emails")
 
-    return SanitizeResult(True, unique_emails, errors, warnings)
+    return SanitizeResult(not errors, unique_emails, errors, warnings)
 
 
 # =============================================================================
@@ -210,7 +217,7 @@ def sanitize_html(html_content: str) -> SanitizeResult:
         return SanitizeResult(False, None, ["HTML content is required"], [])
 
     # Check size
-    if len(html_content) > MAX_HTML_LENGTH:
+    if len(html_content.encode('utf-8')) > MAX_HTML_LENGTH:
         errors.append(f"HTML content exceeds maximum size of {MAX_HTML_LENGTH // 1_000_000}MB")
         return SanitizeResult(False, None, errors, warnings)
 
@@ -227,15 +234,23 @@ def sanitize_html(html_content: str) -> SanitizeResult:
         pattern = re.compile(f'<{tag}[^>]*/>', re.IGNORECASE)
         cleaned = pattern.sub('', cleaned)
 
-    # Remove dangerous attributes
+    # Remove dangerous attributes, including unquoted HTML attribute values.
     for attr in DANGEROUS_ATTRIBUTES:
-        pattern = re.compile(f'{attr}\\s*=\\s*["\'][^"\']*["\']', re.IGNORECASE)
+        pattern = re.compile(
+            rf'\s+{re.escape(attr)}\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)',
+            re.IGNORECASE,
+        )
         if pattern.search(cleaned):
             warnings.append(f"Removed {attr} attribute")
             cleaned = pattern.sub('', cleaned)
 
-    # Remove javascript: URLs
-    cleaned = re.sub(r'href\s*=\s*["\']javascript:[^"\']*["\']', 'href="#"', cleaned, flags=re.IGNORECASE)
+    # Remove script URLs from every URL-bearing attribute, not only href.
+    cleaned = re.sub(
+        r'((?:href|src|action)\s*=\s*)(["\'])\s*javascript:[^"\']*\2',
+        r'\1\2#\2',
+        cleaned,
+        flags=re.IGNORECASE,
+    )
 
     return SanitizeResult(True, cleaned, errors, warnings)
 
@@ -252,7 +267,7 @@ BLOCKED_EXTENSIONS = {
 }
 
 
-def sanitize_attachment(attachment: Dict[str, Any]) -> SanitizeResult:
+def sanitize_attachment(attachment: dict[str, Any]) -> SanitizeResult:
     """
     Sanitize attachment metadata
 
@@ -313,7 +328,7 @@ def sanitize_attachment(attachment: Dict[str, Any]) -> SanitizeResult:
     return SanitizeResult(True, sanitized, errors, warnings)
 
 
-def sanitize_attachments(attachments: List[Dict[str, Any]]) -> SanitizeResult:
+def sanitize_attachments(attachments: list[dict[str, Any]]) -> SanitizeResult:
     """Sanitize a list of attachments"""
     errors = []
     warnings = []
@@ -334,7 +349,7 @@ def sanitize_attachments(attachments: List[Dict[str, Any]]) -> SanitizeResult:
             errors.extend([f"Attachment {i+1}: {e}" for e in result.errors])
         warnings.extend(result.warnings)
 
-    return SanitizeResult(True, valid_attachments, errors, warnings)
+    return SanitizeResult(not errors, valid_attachments, errors, warnings)
 
 
 # =============================================================================
@@ -346,9 +361,9 @@ def sanitize_email_request(
     subject: str,
     html: str = None,
     text: str = None,
-    cc: List[str] = None,
-    bcc: List[str] = None,
-    attachments: List[Dict] = None,
+    cc: list[str] = None,
+    bcc: list[str] = None,
+    attachments: list[dict] = None,
     **kwargs
 ) -> SanitizeResult:
     """
@@ -365,7 +380,7 @@ def sanitize_email_request(
         to = [to]
 
     to_result = sanitize_email_list(to)
-    if not to_result.valid:
+    if not to_result.valid or to_result.errors:
         errors.extend(to_result.errors)
     else:
         sanitized['to'] = to_result.value
@@ -374,7 +389,7 @@ def sanitize_email_request(
     # Sanitize CC
     if cc:
         cc_result = sanitize_email_list(cc)
-        if cc_result.valid:
+        if cc_result.valid and not cc_result.errors:
             sanitized['cc'] = cc_result.value
         errors.extend(cc_result.errors)
         warnings.extend(cc_result.warnings)
@@ -382,7 +397,7 @@ def sanitize_email_request(
     # Sanitize BCC
     if bcc:
         bcc_result = sanitize_email_list(bcc)
-        if bcc_result.valid:
+        if bcc_result.valid and not bcc_result.errors:
             sanitized['bcc'] = bcc_result.value
         errors.extend(bcc_result.errors)
         warnings.extend(bcc_result.warnings)
@@ -443,19 +458,19 @@ def is_valid_email(email: str) -> bool:
     return sanitize_email(email).valid
 
 
-def clean_email(email: str) -> Optional[str]:
+def clean_email(email: str) -> str | None:
     """Clean and return email or None if invalid"""
     result = sanitize_email(email)
     return result.value if result.valid else None
 
 
-def clean_subject(subject: str) -> Optional[str]:
+def clean_subject(subject: str) -> str | None:
     """Clean and return subject or None if invalid"""
     result = sanitize_subject(subject)
     return result.value if result.valid else None
 
 
-def clean_html(html_content: str) -> Optional[str]:
+def clean_html(html_content: str) -> str | None:
     """Clean and return HTML or None if invalid"""
     result = sanitize_html(html_content)
     return result.value if result.valid else None

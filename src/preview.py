@@ -8,13 +8,11 @@ Beautiful email preview and rendering system
 import re
 import html
 import json
-from datetime import datetime
-from typing import Dict, Any, Optional, List
+from typing import Any
 from dataclasses import dataclass
 import logging
 import webbrowser
 import tempfile
-import os
 
 logger = logging.getLogger(__name__)
 
@@ -70,13 +68,15 @@ class CSSInliner:
             if re.match(r'^[a-z]+$', selector):
                 pattern = f'<{selector}([^>]*)>'
 
-                def replace(m):
+                def replace(m, *, selector=selector, style_str=style_str):
                     existing = m.group(1)
                     if 'style=' in existing:
                         # Append to existing style
                         existing = re.sub(
                             r'style="([^"]*)"',
-                            f'style="\\1; {style_str}"',
+                            lambda style_match: (
+                                f'style="{style_match.group(1)}; {style_str}"'
+                            ),
                             existing
                         )
                         return f'<{selector}{existing}>'
@@ -87,7 +87,7 @@ class CSSInliner:
         return html_content
 
     @classmethod
-    def _parse_css(cls, css: str) -> Dict[str, Dict[str, str]]:
+    def _parse_css(cls, css: str) -> dict[str, dict[str, str]]:
         """Parse CSS into rules dict"""
         rules = {}
 
@@ -126,10 +126,10 @@ class RenderedEmail:
     html: str
     text: str
     subject: str
-    preview_url: Optional[str] = None
-    warnings: List[str] = None
+    preview_url: str | None = None
+    warnings: list[str] = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "html": self.html,
             "text": self.text,
@@ -339,7 +339,7 @@ class EmailRenderer:
 
         return text
 
-    def _validate(self, html_content: str) -> List[str]:
+    def _validate(self, html_content: str) -> list[str]:
         """Validate rendered email"""
         warnings = []
 
@@ -376,7 +376,7 @@ class EmailPreview:
 
     def __init__(self):
         self.renderer = EmailRenderer()
-        self._previews: Dict[str, str] = {}
+        self._previews: dict[str, str] = {}
 
     def create_preview(
         self,
@@ -419,7 +419,7 @@ class EmailPreview:
 
         return preview_id
 
-    def get_preview(self, preview_id: str) -> Optional[str]:
+    def get_preview(self, preview_id: str) -> str | None:
         """Get preview HTML by ID"""
         return self._previews.get(preview_id)
 
@@ -680,7 +680,7 @@ class EmailPreview:
 </html>
 """
 
-    def _render_warnings(self, warnings: List[str]) -> str:
+    def _render_warnings(self, warnings: list[str]) -> str:
         """Render warnings section"""
         if not warnings:
             return ""
@@ -698,8 +698,8 @@ class EmailPreview:
 # Global Instances
 # =============================================================================
 
-_renderer: Optional[EmailRenderer] = None
-_preview: Optional[EmailPreview] = None
+_renderer: EmailRenderer | None = None
+_preview: EmailPreview | None = None
 
 
 def get_renderer() -> EmailRenderer:

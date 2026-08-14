@@ -7,16 +7,19 @@ Uses Python's built-in http.server (no Flask/FastAPI dependency)
 """
 
 import json
+import html
 import logging
 import re
+import secrets
 import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
-from typing import Dict, Any, Optional, Callable, Tuple
-from datetime import datetime
-from functools import wraps
+import uuid
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs, unquote
+from typing import Any
+from collections.abc import Callable
 
 from .config import settings
+from .time_utils import utc_iso
 
 logger = logging.getLogger(__name__)
 
@@ -25,18 +28,29 @@ logger = logging.getLogger(__name__)
 # Response Helpers
 # =============================================================================
 
-def json_response(data: Any, status: int = 200) -> Tuple[bytes, int, Dict[str, str]]:
+def json_response(
+    data: Any,
+    status: int = 200,
+    request_id: str | None = None,
+) -> tuple[bytes, int, dict[str, str]]:
     """Create JSON response"""
     body = json.dumps(data, default=str).encode('utf-8')
     headers = {
         'Content-Type': 'application/json',
         'Content-Length': str(len(body)),
-        'X-Powered-By': 'BOB-Mailer/2.0'
+        'X-Powered-By': 'BOB-Mailer/3.0'
     }
+    if request_id:
+        headers['X-Request-ID'] = request_id
     return body, status, headers
 
 
-def error_response(message: str, status: int = 400, code: str = None) -> Tuple[bytes, int, Dict[str, str]]:
+def error_response(
+    message: str,
+    status: int = 400,
+    code: str = None,
+    request_id: str | None = None,
+) -> tuple[bytes, int, dict[str, str]]:
     """Create error response"""
     data = {
         'success': False,
@@ -45,10 +59,10 @@ def error_response(message: str, status: int = 400, code: str = None) -> Tuple[b
             'code': code or f'ERR_{status}'
         }
     }
-    return json_response(data, status)
+    return json_response(data, status, request_id=request_id)
 
 
-def success_response(data: Any = None, message: str = "Success") -> Tuple[bytes, int, Dict[str, str]]:
+def success_response(data: Any = None, message: str = "Success") -> tuple[bytes, int, dict[str, str]]:
     """Create success response"""
     response = {
         'success': True,
@@ -59,6 +73,16 @@ def success_response(data: Any = None, message: str = "Success") -> Tuple[bytes,
     return json_response(response, 200)
 
 
+class RequestError(Exception):
+    """Safe client-facing request failure."""
+
+    def __init__(self, message: str, status: int, code: str):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.code = code
+
+
 # =============================================================================
 # Router
 # =============================================================================
@@ -67,7 +91,7 @@ class Router:
     """Simple URL router"""
 
     def __init__(self):
-        self.routes: Dict[str, Dict[str, Callable]] = {}
+        self.routes: dict[str, dict[str, Callable]] = {}
 
     def add_route(self, method: str, path: str, handler: Callable):
         """Add route"""
@@ -107,7 +131,7 @@ class Router:
             return func
         return decorator
 
-    def match(self, method: str, path: str) -> Tuple[Optional[Callable], Dict[str, str]]:
+    def match(self, method: str, path: str) -> tuple[Callable | None, dict[str, str]]:
         """Match route and extract params"""
         for pattern, methods in self.routes.items():
             match = re.match(pattern, path)
@@ -133,21 +157,35 @@ class Request:
         self.path = urlparse(handler.path).path
         self.query = parse_qs(urlparse(handler.path).query)
         self.headers = dict(handler.headers)
+        request_id = self.get_header('X-Request-ID')
+        self.request_id = request_id if request_id and re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', request_id) else str(uuid.uuid4())
 
         # Read body
-        content_length = int(handler.headers.get('Content-Length', 0))
+        try:
+            content_length = int(handler.headers.get('Content-Length', 0))
+        except (TypeError, ValueError) as exc:
+            raise RequestError('Invalid Content-Length', 400, 'INVALID_CONTENT_LENGTH') from exc
+        if content_length < 0:
+            raise RequestError('Invalid Content-Length', 400, 'INVALID_CONTENT_LENGTH')
+        if content_length > settings.api_max_body_bytes:
+            raise RequestError('Request body exceeds configured limit', 413, 'BODY_TOO_LARGE')
         self.raw_body = handler.rfile.read(content_length) if content_length > 0 else b''
 
         # Parse JSON body
         self._json = None
-        if self.raw_body and 'application/json' in self.headers.get('Content-Type', ''):
+        self.json_error: str | None = None
+        content_type = self.get_header('Content-Type', '').lower()
+        if self.raw_body and ('application/json' in content_type or 'application/x-www-form-urlencoded' in content_type):
             try:
-                self._json = json.loads(self.raw_body.decode('utf-8'))
-            except json.JSONDecodeError:
-                pass
+                decoded = self.raw_body.decode('utf-8')
+                if decoded.startswith('data='):
+                    decoded = unquote(decoded.split('=', 1)[1])
+                self._json = json.loads(decoded)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self.json_error = str(exc)
 
     @property
-    def json(self) -> Optional[Dict]:
+    def json(self) -> dict | None:
         """Get JSON body"""
         return self._json
 
@@ -155,6 +193,14 @@ class Request:
         """Get query parameter"""
         values = self.query.get(name, [])
         return values[0] if values else default
+
+    def get_header(self, name: str, default: Any = None) -> Any:
+        """Read a request header case-insensitively."""
+        wanted = name.lower()
+        for key, value in self.headers.items():
+            if key.lower() == wanted:
+                return value
+        return default
 
 
 # =============================================================================
@@ -168,7 +214,9 @@ router = Router()
 class BOBAPIHandler(BaseHTTPRequestHandler):
     """BOB Mailer API request handler"""
 
-    server_version = 'BOB-Mailer/2.0'
+    server_version = 'BOB-Mailer/3.0'
+
+    PUBLIC_PATHS = {'/api/health/live', '/api/health/ready', '/api/version'}
 
     def do_GET(self):
         self._handle_request()
@@ -190,8 +238,27 @@ class BOBAPIHandler(BaseHTTPRequestHandler):
 
     def _handle_request(self):
         """Handle incoming request"""
+        request = None
         try:
             request = Request(self)
+
+            if request.json_error:
+                body, status, headers = error_response(
+                    'Malformed JSON request body', 400, 'MALFORMED_JSON', request.request_id
+                )
+                self._write_response(body, status, headers, request)
+                return
+
+            authorized, auth_status, auth_code = self._authorize(request)
+            if not authorized:
+                body, status, headers = error_response(
+                    'Authentication required' if auth_status == 401 else 'API authentication is not configured',
+                    auth_status,
+                    auth_code,
+                    request.request_id,
+                )
+                self._write_response(body, status, headers, request)
+                return
 
             # Match route
             handler, params = router.match(request.method, request.path)
@@ -204,35 +271,67 @@ class BOBAPIHandler(BaseHTTPRequestHandler):
                     body, status, headers = result
                 else:
                     body, status, headers = json_response(result)
-
-                self.send_response(status)
-                self._send_cors_headers()
-                for key, value in headers.items():
-                    self.send_header(key, value)
-                self.end_headers()
-                self.wfile.write(body)
+                self._write_response(body, status, headers, request)
             else:
                 # Not found
-                body, status, headers = error_response('Not found', 404, 'NOT_FOUND')
-                self.send_response(status)
-                self._send_cors_headers()
-                for key, value in headers.items():
-                    self.send_header(key, value)
-                self.end_headers()
-                self.wfile.write(body)
+                body, status, headers = error_response('Not found', 404, 'NOT_FOUND', request.request_id)
+                self._write_response(body, status, headers, request)
 
-        except Exception as e:
-            logger.exception(f"API error: {e}")
-            body, status, headers = error_response(str(e), 500, 'INTERNAL_ERROR')
-            self.send_response(status)
-            for key, value in headers.items():
-                self.send_header(key, value)
-            self.end_headers()
-            self.wfile.write(body)
+        except RequestError as exc:
+            request_id = request.request_id if request else str(uuid.uuid4())
+            body, status, headers = error_response(exc.message, exc.status, exc.code, request_id)
+            self._write_response(body, status, headers, request)
+        except Exception:
+            logger.exception("API request failed")
+            request_id = request.request_id if request else str(uuid.uuid4())
+            body, status, headers = error_response(
+                'Request could not be processed', 500, 'INTERNAL_ERROR', request_id
+            )
+            self._write_response(body, status, headers, request)
+
+    def _authorize(self, request: Request) -> tuple[bool, int, str]:
+        """Authorize API routes without weakening signed webhook ingress."""
+        if request.path in self.PUBLIC_PATHS or request.path.startswith('/api/webhooks/'):
+            return True, 200, ''
+        if not settings.api_auth_required:
+            return True, 200, ''
+
+        configured = settings.api_auth_token.strip()
+        if not configured:
+            return False, 503, 'AUTH_NOT_CONFIGURED'
+
+        authorization = request.get_header('Authorization', '')
+        supplied = authorization[7:].strip() if authorization.lower().startswith('bearer ') else ''
+        supplied = supplied or request.get_header('X-API-Key', '')
+        if supplied and secrets.compare_digest(supplied, configured):
+            return True, 200, ''
+        return False, 401, 'UNAUTHORIZED'
+
+    def _write_response(
+        self,
+        body: bytes,
+        status: int,
+        headers: dict[str, str],
+        request: Request | None = None,
+    ):
+        self.send_response(status)
+        self._send_cors_headers()
+        if request and 'X-Request-ID' not in headers:
+            headers = {**headers, 'X-Request-ID': request.request_id}
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
 
     def _send_cors_headers(self):
-        """Send CORS headers"""
-        self.send_header('Access-Control-Allow-Origin', '*')
+        """Send allowlisted CORS headers."""
+        origin = self.headers.get('Origin')
+        allowed = {
+            value.strip() for value in settings.api_cors_origins.split(',') if value.strip()
+        }
+        if origin and origin in allowed:
+            self.send_header('Access-Control-Allow-Origin', origin)
+            self.send_header('Vary', 'Origin')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
         self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key')
 
@@ -253,9 +352,11 @@ def health_check(request: Request):
         from .health import get_health_monitor
         monitor = get_health_monitor()
         health = monitor.check_health(detailed=request.get_param('detailed') == 'true')
-        return json_response(health.to_dict())
-    except Exception as e:
-        return json_response({'status': 'ok', 'timestamp': datetime.utcnow().isoformat()})
+        status = 503 if health.status.value == 'unhealthy' else 200
+        return json_response(health.to_dict(), status)
+    except Exception:
+        logger.exception("Health check failed")
+        return json_response({'status': 'unhealthy', 'timestamp': utc_iso()}, 503)
 
 
 @router.get('/api/health/live')
@@ -274,7 +375,8 @@ def readiness_check(request: Request):
         status = 200 if result['ready'] else 503
         return json_response(result, status)
     except Exception:
-        return json_response({'ready': True, 'status': 'ok'})
+        logger.exception("Readiness check failed")
+        return json_response({'ready': False, 'status': 'unhealthy', 'error': 'readiness_check_failed'}, 503)
 
 
 @router.get('/api/version')
@@ -306,23 +408,22 @@ def send_email(request: Request):
         return error_response('Either html or text content required', 400)
 
     try:
-        from .sender import ZeptoMailer
-        from .validators import validate_email
+        from .providers import get_provider
+        from .exceptions import ValidationError
 
-        # Validate email
-        validation = validate_email(data['to'])
-        if not validation.valid:
-            return error_response(f'Invalid email: {validation.errors[0]}', 400, 'INVALID_EMAIL')
-
-        mailer = ZeptoMailer()
+        mailer = get_provider()
         result = mailer.send(
             to=data['to'],
             subject=data['subject'],
-            html=data.get('html', f"<p>{data.get('text', '')}</p>"),
+            html=data.get('html') or f"<p>{html.escape(str(data.get('text', '')))}</p>",
             text=data.get('text'),
             from_email=data.get('from_email'),
             from_name=data.get('from_name'),
+            cc=data.get('cc'),
+            bcc=data.get('bcc'),
             reply_to=data.get('reply_to'),
+            attachments=data.get('attachments'),
+            client_reference=data.get('client_reference'),
             track_clicks=data.get('track_clicks', True),
             track_opens=data.get('track_opens', True)
         )
@@ -335,8 +436,13 @@ def send_email(request: Request):
         else:
             return error_response(result['message'], 400, 'SEND_FAILED')
 
-    except Exception as e:
-        return error_response(str(e), 500)
+    except ValidationError as exc:
+        return error_response(exc.message, 400, 'INVALID_EMAIL_REQUEST')
+    except ValueError:
+        return error_response('Email provider is not configured', 503, 'PROVIDER_NOT_CONFIGURED')
+    except Exception:
+        logger.exception("Immediate email send failed")
+        return error_response('Email could not be sent', 502, 'SEND_FAILED')
 
 
 @router.post('/api/send/batch')
@@ -356,9 +462,9 @@ def send_batch(request: Request):
     shared_text = data.get('text')
 
     try:
-        from .sender import ZeptoMailer
+        from .providers import get_provider
 
-        mailer = ZeptoMailer()
+        mailer = get_provider()
 
         # Build emails list for send_batch
         # Recipients can be strings or dicts with personalization
@@ -391,8 +497,11 @@ def send_batch(request: Request):
             'results': results
         })
 
-    except Exception as e:
-        return error_response(str(e), 500)
+    except ValueError:
+        return error_response('Email provider is not configured', 503, 'PROVIDER_NOT_CONFIGURED')
+    except Exception:
+        logger.exception("Batch email send failed")
+        return error_response('Batch email could not be sent', 502, 'SEND_FAILED')
 
 
 # Queue Operations
@@ -402,6 +511,11 @@ def enqueue_email(request: Request):
     data = request.json
     if not data:
         return error_response('Request body required', 400)
+    for field in ('to', 'subject'):
+        if field not in data:
+            return error_response(f'Missing required field: {field}', 400, 'MISSING_FIELD')
+    if not data.get('html') and not data.get('text'):
+        return error_response('Either html or text content required', 400, 'MISSING_CONTENT')
 
     try:
         from .queue import get_queue
@@ -410,9 +524,24 @@ def enqueue_email(request: Request):
         job = queue.enqueue(
             to=data['to'],
             subject=data['subject'],
-            html=data.get('html', f"<p>{data.get('text', '')}</p>"),
+            html=data.get('html') or f"<p>{html.escape(str(data.get('text', '')))}</p>",
             text=data.get('text'),
-            priority=data.get('priority', 5)
+            priority=data.get('priority', 5),
+            scheduled_at=data.get('scheduled_at'),
+            cc=data.get('cc'),
+            bcc=data.get('bcc'),
+            from_email=data.get('from_email'),
+            from_name=data.get('from_name'),
+            reply_to=data.get('reply_to'),
+            attachments=data.get('attachments'),
+            template=data.get('template'),
+            template_data=data.get('template_data'),
+            track_clicks=data.get('track_clicks', True),
+            track_opens=data.get('track_opens', True),
+            client_reference=data.get('client_reference'),
+            tags=data.get('tags'),
+            metadata=data.get('metadata'),
+            request_id=request.request_id,
         )
 
         return success_response({
@@ -420,8 +549,11 @@ def enqueue_email(request: Request):
             'status': job.status
         }, 'Email queued successfully')
 
-    except Exception as e:
-        return error_response(str(e), 500)
+    except (KeyError, TypeError, ValueError) as exc:
+        return error_response(str(exc), 400, 'INVALID_QUEUE_REQUEST')
+    except Exception:
+        logger.exception("Queue enqueue failed")
+        return error_response('Email could not be queued', 500, 'QUEUE_ERROR')
 
 
 @router.get('/api/queue/stats')
@@ -435,8 +567,9 @@ def queue_stats(request: Request):
 
         return success_response(stats)
 
-    except Exception as e:
-        return error_response(str(e), 500)
+    except Exception:
+        logger.exception("Queue statistics failed")
+        return error_response('Queue statistics unavailable', 500, 'QUEUE_ERROR')
 
 
 @router.get('/api/queue/jobs')
@@ -466,8 +599,11 @@ def list_jobs(request: Request):
             'total': len(jobs)
         })
 
-    except Exception as e:
-        return error_response(str(e), 500)
+    except (TypeError, ValueError):
+        return error_response('Invalid queue list parameters', 400, 'INVALID_PARAMETERS')
+    except Exception:
+        logger.exception("Queue listing failed")
+        return error_response('Queue jobs unavailable', 500, 'QUEUE_ERROR')
 
 
 @router.get('/api/queue/jobs/:job_id')
@@ -492,13 +628,15 @@ def get_job(request: Request, job_id: str):
             'max_retries': job.max_retries,
             'created_at': job.created_at,
             'started_at': job.started_at,
+            'submitted_at': job.submitted_at,
             'completed_at': job.completed_at,
             'error': job.error,
             'request_id': job.request_id
         })
 
-    except Exception as e:
-        return error_response(str(e), 500)
+    except Exception:
+        logger.exception("Queue job lookup failed")
+        return error_response('Queue job unavailable', 500, 'QUEUE_ERROR')
 
 
 @router.delete('/api/queue/jobs/:job_id')
@@ -513,8 +651,9 @@ def cancel_job(request: Request, job_id: str):
         else:
             return error_response('Could not cancel job', 400)
 
-    except Exception as e:
-        return error_response(str(e), 500)
+    except Exception:
+        logger.exception("Queue cancellation failed")
+        return error_response('Queue job could not be cancelled', 500, 'QUEUE_ERROR')
 
 
 # Analytics
@@ -541,8 +680,11 @@ def get_analytics(request: Request):
             'bounce_rate': metrics.bounce_rate
         })
 
-    except Exception as e:
-        return error_response(str(e), 500)
+    except (TypeError, ValueError):
+        return error_response('Invalid analytics period', 400, 'INVALID_PARAMETERS')
+    except Exception:
+        logger.exception("Analytics lookup failed")
+        return error_response('Analytics unavailable', 500, 'ANALYTICS_ERROR')
 
 
 # Campaigns
@@ -561,8 +703,11 @@ def list_campaigns(request: Request):
             'total': len(campaigns)
         })
 
-    except Exception as e:
-        return error_response(str(e), 500)
+    except (TypeError, ValueError):
+        return error_response('Invalid campaign list parameters', 400, 'INVALID_PARAMETERS')
+    except Exception:
+        logger.exception("Campaign listing failed")
+        return error_response('Campaigns unavailable', 500, 'CAMPAIGN_ERROR')
 
 
 @router.post('/api/campaigns')
@@ -571,6 +716,9 @@ def create_campaign(request: Request):
     data = request.json
     if not data:
         return error_response('Request body required', 400)
+    for field in ('name', 'subject', 'html_content'):
+        if not data.get(field):
+            return error_response(f'Missing required field: {field}', 400, 'MISSING_FIELD')
 
     try:
         from .campaigns import get_campaign_manager
@@ -582,13 +730,33 @@ def create_campaign(request: Request):
             html_content=data['html_content'],
             text_content=data.get('text_content'),
             recipients=data.get('recipients', []),
-            tags=data.get('tags', [])
+            from_email=data.get('from_email'),
+            from_name=data.get('from_name'),
+            reply_to=data.get('reply_to'),
+            segment_id=data.get('segment_id'),
+            scheduled_at=data.get('scheduled_at'),
+            send_window_start=data.get('send_window_start'),
+            send_window_end=data.get('send_window_end'),
+            timezone=data.get('timezone', 'UTC'),
+            is_ab_test=data.get('is_ab_test', False),
+            winner_criteria=data.get('winner_criteria', 'open_rate'),
+            auto_select_winner=data.get('auto_select_winner', True),
+            test_duration_hours=data.get('test_duration_hours', 24),
+            test_percentage=data.get('test_percentage', 20.0),
+            track_opens=data.get('track_opens', True),
+            track_clicks=data.get('track_clicks', True),
+            client_reference=data.get('client_reference'),
+            tags=data.get('tags', []),
+            metadata=data.get('metadata', {}),
         )
 
         return success_response(campaign.to_dict(), 'Campaign created')
 
-    except Exception as e:
-        return error_response(str(e), 500)
+    except (KeyError, TypeError, ValueError) as exc:
+        return error_response(str(exc), 400, 'INVALID_CAMPAIGN')
+    except Exception:
+        logger.exception("Campaign creation failed")
+        return error_response('Campaign could not be created', 500, 'CAMPAIGN_ERROR')
 
 
 @router.get('/api/campaigns/:campaign_id')
@@ -605,8 +773,9 @@ def get_campaign(request: Request, campaign_id: str):
 
         return success_response(campaign.to_dict())
 
-    except Exception as e:
-        return error_response(str(e), 500)
+    except Exception:
+        logger.exception("Campaign lookup failed")
+        return error_response('Campaign unavailable', 500, 'CAMPAIGN_ERROR')
 
 
 @router.post('/api/campaigns/:campaign_id/start')
@@ -623,8 +792,58 @@ def start_campaign(request: Request, campaign_id: str):
 
         return success_response(campaign.to_dict(), 'Campaign started')
 
-    except Exception as e:
-        return error_response(str(e), 400)
+    except (TypeError, ValueError):
+        return error_response('Campaign cannot be started in its current state', 400, 'INVALID_CAMPAIGN_STATE')
+    except Exception:
+        logger.exception("Campaign start failed")
+        return error_response('Campaign could not be started', 500, 'CAMPAIGN_ERROR')
+
+
+@router.post('/api/campaigns/:campaign_id/pause')
+def pause_campaign(request: Request, campaign_id: str):
+    """Pause a campaign and cancel only its queued jobs."""
+    try:
+        from .campaigns import get_campaign_manager
+        campaign = get_campaign_manager().pause(campaign_id)
+        if not campaign:
+            return error_response('Campaign not found', 404, 'NOT_FOUND')
+        return success_response(campaign.to_dict(), 'Campaign paused')
+    except (TypeError, ValueError):
+        return error_response('Campaign cannot be paused in its current state', 400, 'INVALID_CAMPAIGN_STATE')
+    except Exception:
+        logger.exception("Campaign pause failed")
+        return error_response('Campaign could not be paused', 500, 'CAMPAIGN_ERROR')
+
+
+@router.post('/api/campaigns/:campaign_id/resume')
+def resume_campaign(request: Request, campaign_id: str):
+    """Resume a paused campaign and enqueue remaining recipients."""
+    try:
+        from .campaigns import get_campaign_manager
+        campaign = get_campaign_manager().resume(campaign_id)
+        if not campaign:
+            return error_response('Campaign not found', 404, 'NOT_FOUND')
+        return success_response(campaign.to_dict(), 'Campaign resumed')
+    except (TypeError, ValueError):
+        return error_response('Campaign cannot be resumed in its current state', 400, 'INVALID_CAMPAIGN_STATE')
+    except Exception:
+        logger.exception("Campaign resume failed")
+        return error_response('Campaign could not be resumed', 500, 'CAMPAIGN_ERROR')
+
+
+@router.delete('/api/campaigns/:campaign_id')
+def delete_campaign(request: Request, campaign_id: str):
+    """Delete a campaign that is not running."""
+    try:
+        from .campaigns import get_campaign_manager
+        if get_campaign_manager().delete(campaign_id):
+            return success_response(message='Campaign deleted')
+        return error_response('Campaign not found', 404, 'NOT_FOUND')
+    except (TypeError, ValueError):
+        return error_response('Campaign cannot be deleted in its current state', 400, 'INVALID_CAMPAIGN_STATE')
+    except Exception:
+        logger.exception("Campaign deletion failed")
+        return error_response('Campaign could not be deleted', 500, 'CAMPAIGN_ERROR')
 
 
 # Webhooks
@@ -635,14 +854,17 @@ def handle_webhook(request: Request):
         from .webhooks import get_webhook_handler
 
         handler = get_webhook_handler()
-        signature = request.headers.get('X-Webhook-Signature', '')
+        signature = request.get_header('producer-signature') or request.get_header(
+            'X-Webhook-Signature', ''
+        )
 
-        result = handler.handle(request.json or {}, signature)
+        result = handler.handle(request.json or {}, signature, raw_body=request.raw_body)
 
         return json_response(result, 200 if result['success'] else 400)
 
-    except Exception as e:
-        return error_response(str(e), 500)
+    except Exception:
+        logger.exception("Webhook route failed")
+        return error_response('Webhook could not be processed', 400, 'WEBHOOK_ERROR')
 
 
 # Metrics (Prometheus format)
@@ -660,8 +882,9 @@ def prometheus_metrics(request: Request):
             'Content-Length': str(len(body))
         }
 
-    except Exception as e:
-        return error_response(str(e), 500)
+    except Exception:
+        logger.exception("Metrics export failed")
+        return error_response('Metrics unavailable', 500, 'METRICS_ERROR')
 
 
 # =============================================================================
@@ -676,11 +899,11 @@ class BOBAPIServer:
     Lightweight REST API server for BOB Mailer
     """
 
-    def __init__(self, host: str = '0.0.0.0', port: int = 8080):
-        self.host = host
-        self.port = port
-        self._server: Optional[HTTPServer] = None
-        self._thread: Optional[threading.Thread] = None
+    def __init__(self, host: str = None, port: int = None):
+        self.host = settings.api_host if host is None else host
+        self.port = settings.api_port if port is None else port
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
 
     def start(self, blocking: bool = True):
         """
@@ -689,12 +912,15 @@ class BOBAPIServer:
         Args:
             blocking: If True, block until server stops
         """
-        self._server = HTTPServer((self.host, self.port), BOBAPIHandler)
+        self._server = ThreadingHTTPServer((self.host, self.port), BOBAPIHandler)
+        # Port 0 is useful for tests and supervised ephemeral instances; make
+        # the bound port part of the server's truthful runtime state.
+        self.port = self._server.server_address[1]
 
         logger.info(f"BOB Mailer API Server starting on http://{self.host}:{self.port}")
         print(f"""
 ╔══════════════════════════════════════════════════════════════════╗
-║                BOB Mailer API Server v2.0                        ║
+║                BOB Mailer API Server v3.0                        ║
 ║                Break Ordinary Boundaries                         ║
 ╠══════════════════════════════════════════════════════════════════╣
 ║  Server running on: http://{self.host}:{self.port:<24}          ║
@@ -730,7 +956,7 @@ class BOBAPIServer:
             logger.info("API server stopped")
 
 
-def run_server(host: str = '0.0.0.0', port: int = 8080):
+def run_server(host: str = None, port: int = None):
     """Run the API server"""
     server = BOBAPIServer(host=host, port=port)
     server.start(blocking=True)
@@ -743,5 +969,5 @@ def run_server(host: str = '0.0.0.0', port: int = 8080):
 def add_api_commands(subparsers):
     """Add API commands to CLI parser"""
     p = subparsers.add_parser('api', help='Start REST API server')
-    p.add_argument('--host', '-H', default='0.0.0.0', help='Host to bind to')
-    p.add_argument('--port', '-p', type=int, default=8080, help='Port to listen on')
+    p.add_argument('--host', '-H', default=settings.api_host, help='Host to bind to')
+    p.add_argument('--port', '-p', type=int, default=settings.api_port, help='Port to listen on')

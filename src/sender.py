@@ -9,12 +9,15 @@ Philosophy: Nishkaam Karma Yoga (Selfless Service)
 
 import time
 import logging
-from typing import List, Dict, Any, Optional, Union
+import html as html_utils
+from typing import Any
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from .config import settings
+from .exceptions import ValidationError
+from .sanitize import sanitize_email_request
 
 # Configure logging
 logging.basicConfig(
@@ -47,9 +50,9 @@ class ZeptoMailer:
 
     def __init__(
         self,
-        api_key: Optional[str] = None,
-        from_email: Optional[str] = None,
-        from_name: Optional[str] = None
+        api_key: str | None = None,
+        from_email: str | None = None,
+        from_name: str | None = None
     ):
         """
         Initialize ZeptoMailer
@@ -62,11 +65,11 @@ class ZeptoMailer:
         Raises:
             ValueError: If API key not configured
         """
-        self.api_key = api_key or settings.zepomail_api_key
-        self.from_email = from_email or settings.zepomail_from_email
-        self.from_name = from_name or settings.zepomail_from_name
-        self.api_url = settings.zepomail_api_url
-        self.batch_url = settings.zepomail_batch_url
+        self.api_key = api_key or settings.zeptomail_api_key
+        self.from_email = from_email or settings.zeptomail_from_email
+        self.from_name = from_name or settings.zeptomail_from_name
+        self.api_url = settings.zeptomail_api_url
+        self.batch_url = settings.zeptomail_batch_url
 
         # Tracking settings
         self.track_clicks = settings.enable_click_tracking
@@ -83,7 +86,7 @@ class ZeptoMailer:
         if not self.api_key:
             raise ValueError(
                 "ZeptoMail API key not configured. "
-                "Set ZEPOMAIL_API_KEY in .env file or pass api_key parameter."
+                "Set ZEPTOMAIL_API_KEY in .env file or pass api_key parameter."
             )
 
         logger.info(f"BOB ZeptoMailer initialized: {self.from_email} -> {self.api_url}")
@@ -92,13 +95,9 @@ class ZeptoMailer:
         """Create HTTP session with retry strategy"""
         session = requests.Session()
 
-        # Configure automatic retries for transient errors
-        retry_strategy = Retry(
-            total=3,
-            backoff_factor=0.5,
-            status_forcelist=[429, 500, 502, 503, 504],
-            allowed_methods=["POST"]
-        )
+        # POST retries are owned by _send_with_retry. Retrying at both the
+        # urllib3 and application layers can create duplicate emails.
+        retry_strategy = Retry(total=0)
 
         adapter = HTTPAdapter(max_retries=retry_strategy)
         session.mount("https://", adapter)
@@ -108,21 +107,21 @@ class ZeptoMailer:
 
     def send(
         self,
-        to: Union[str, List[str]],
+        to: str | list[str],
         subject: str,
         html: str,
-        text: Optional[str] = None,
-        from_email: Optional[str] = None,
-        from_name: Optional[str] = None,
-        cc: Optional[List[str]] = None,
-        bcc: Optional[List[str]] = None,
-        reply_to: Optional[str] = None,
-        track_clicks: Optional[bool] = None,
-        track_opens: Optional[bool] = None,
-        client_reference: Optional[str] = None,
-        attachments: Optional[List[Dict[str, Any]]] = None,
+        text: str | None = None,
+        from_email: str | None = None,
+        from_name: str | None = None,
+        cc: list[str] | None = None,
+        bcc: list[str] | None = None,
+        reply_to: str | None = None,
+        track_clicks: bool | None = None,
+        track_opens: bool | None = None,
+        client_reference: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
         retry: bool = True
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Send email via ZeptoMail API
 
@@ -162,6 +161,32 @@ class ZeptoMailer:
             if result['success']:
                 print(f"Sent! Request ID: {result['request_id']}")
         """
+        validation = sanitize_email_request(
+            to=to,
+            subject=subject,
+            html=html,
+            text=text,
+            cc=cc,
+            bcc=bcc,
+            attachments=attachments,
+        )
+        if not validation.valid:
+            raise ValidationError(
+                "Invalid email request",
+                field="email_request",
+                errors=validation.errors,
+                warnings=validation.warnings,
+            )
+
+        clean = validation.value
+        to = clean.get('to', to)
+        subject = clean.get('subject', subject)
+        text = clean.get('text', text)
+        html = clean.get('html') or f"<p>{html_utils.escape(text or '')}</p>"
+        cc = clean.get('cc', cc)
+        bcc = clean.get('bcc', bcc)
+        attachments = clean.get('attachments', attachments)
+
         # Build payload
         payload = self._build_payload(
             to=to,
@@ -187,9 +212,9 @@ class ZeptoMailer:
 
     def send_batch(
         self,
-        emails: List[Dict[str, Any]],
+        emails: list[dict[str, Any]],
         delay_between: float = 0.1
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """
         Send multiple emails in batch
 
@@ -223,12 +248,12 @@ class ZeptoMailer:
 
     def send_template(
         self,
-        to: Union[str, List[str]],
+        to: str | list[str],
         template: str,
-        data: Dict[str, Any],
-        subject: Optional[str] = None,
+        data: dict[str, Any],
+        subject: str | None = None,
         **kwargs
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Send email using template
 
@@ -259,20 +284,20 @@ class ZeptoMailer:
 
     def _build_payload(
         self,
-        to: Union[str, List[str]],
+        to: str | list[str],
         subject: str,
         html: str,
-        text: Optional[str] = None,
-        from_email: Optional[str] = None,
-        from_name: Optional[str] = None,
-        cc: Optional[List[str]] = None,
-        bcc: Optional[List[str]] = None,
-        reply_to: Optional[str] = None,
-        track_clicks: Optional[bool] = None,
-        track_opens: Optional[bool] = None,
-        client_reference: Optional[str] = None,
-        attachments: Optional[List[Dict[str, Any]]] = None
-    ) -> Dict[str, Any]:
+        text: str | None = None,
+        from_email: str | None = None,
+        from_name: str | None = None,
+        cc: list[str] | None = None,
+        bcc: list[str] | None = None,
+        reply_to: str | None = None,
+        track_clicks: bool | None = None,
+        track_opens: bool | None = None,
+        client_reference: str | None = None,
+        attachments: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
         """Build ZeptoMail API request payload"""
 
         # Normalize recipients to list
@@ -336,7 +361,7 @@ class ZeptoMailer:
 
         return payload
 
-    def _send_request(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _send_request(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Send single HTTP request to ZeptoMail API"""
 
         headers = {
@@ -350,7 +375,7 @@ class ZeptoMailer:
                 self.api_url,
                 json=payload,
                 headers=headers,
-                timeout=30
+                timeout=(5, settings.api_request_timeout)
             )
 
             result = self._parse_response(response)
@@ -385,7 +410,7 @@ class ZeptoMailer:
                 "data": None
             }
 
-    def _send_with_retry(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _send_with_retry(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Send request with exponential backoff retry"""
 
         last_error = None
@@ -404,6 +429,9 @@ class ZeptoMailer:
 
             if attempt < self.max_retries:
                 delay = self.retry_delay * (self.retry_backoff ** attempt)
+                if result.get("retry_after") is not None:
+                    delay = max(delay, result["retry_after"])
+                delay = min(delay, settings.retry_max_delay)
                 logger.warning(
                     f"Request failed (attempt {attempt + 1}/{self.max_retries + 1}), "
                     f"retrying in {delay:.1f}s..."
@@ -413,7 +441,7 @@ class ZeptoMailer:
         logger.error(f"All {self.max_retries + 1} attempts failed")
         return last_error
 
-    def _parse_response(self, response: requests.Response) -> Dict[str, Any]:
+    def _parse_response(self, response: requests.Response) -> dict[str, Any]:
         """Parse ZeptoMail API response"""
 
         result = {
@@ -424,6 +452,13 @@ class ZeptoMailer:
             "data": None,
             "error": None
         }
+
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                result["retry_after"] = max(0, int(retry_after))
+            except ValueError:
+                pass
 
         if response.content:
             try:
@@ -451,7 +486,7 @@ class ZeptoMailer:
 
         return result
 
-    def test_connection(self) -> Dict[str, Any]:
+    def test_connection(self) -> dict[str, Any]:
         """
         Test API connection by sending a minimal request
 
@@ -465,7 +500,6 @@ class ZeptoMailer:
             "from_email": self.from_email,
             "from_name": self.from_name,
             "api_key_set": bool(self.api_key),
-            "api_key_preview": f"{self.api_key[:20]}..." if self.api_key else None
         }
 
 
@@ -490,7 +524,7 @@ if __name__ == "__main__":
     try:
         mailer = ZeptoMailer()
 
-        print(f"\nConfiguration:")
+        print("\nConfiguration:")
         print(f"  API URL: {mailer.api_url}")
         print(f"  From: {mailer.from_name} <{mailer.from_email}>")
         print(f"  Tracking: clicks={mailer.track_clicks}, opens={mailer.track_opens}")
@@ -534,7 +568,7 @@ if __name__ == "__main__":
             client_reference="bob-test-001"
         )
 
-        print(f"\nResult:")
+        print("\nResult:")
         print(f"  Success: {result['success']}")
         print(f"  Status Code: {result['status_code']}")
         print(f"  Message: {result['message']}")

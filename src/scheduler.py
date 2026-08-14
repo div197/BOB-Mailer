@@ -13,11 +13,13 @@ import time
 import threading
 import logging
 from datetime import datetime, timedelta
-from typing import Optional, Callable, List, Dict, Any
+from typing import Any
+from collections.abc import Callable
 from dataclasses import dataclass
 import signal
 
 from .config import settings
+from .time_utils import parse_datetime, utc_iso, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +30,7 @@ class ScheduledTask:
     name: str
     interval_seconds: int
     callback: Callable
-    last_run: Optional[datetime] = None
+    last_run: datetime | None = None
     enabled: bool = True
     run_on_start: bool = False
 
@@ -54,10 +56,10 @@ class Scheduler:
             tick_interval: How often to check for tasks (seconds)
         """
         self.tick_interval = tick_interval
-        self._tasks: List[ScheduledTask] = []
+        self._tasks: list[ScheduledTask] = []
         self._running = False
-        self._thread: Optional[threading.Thread] = None
-        self._start_time: Optional[datetime] = None
+        self._thread: threading.Thread | None = None
+        self._start_time: datetime | None = None
 
         # Register default autonomous tasks
         self._register_default_tasks()
@@ -159,7 +161,7 @@ class Scheduler:
         """Start the scheduler"""
         self._setup_signals()
         self._running = True
-        self._start_time = datetime.utcnow()
+        self._start_time = utc_now()
 
         logger.info("BOB Scheduler started - Autonomous mode active")
 
@@ -197,7 +199,7 @@ class Scheduler:
         """Main scheduler loop"""
         while self._running:
             try:
-                now = datetime.utcnow()
+                now = utc_now()
 
                 for task in self._tasks:
                     if not task.enabled:
@@ -226,7 +228,7 @@ class Scheduler:
         try:
             logger.debug(f"Running task: {task.name}")
             task.callback()
-            task.last_run = datetime.utcnow()
+            task.last_run = utc_now()
         except Exception as e:
             logger.error(f"Task {task.name} failed: {e}")
 
@@ -240,22 +242,15 @@ class Scheduler:
             from .campaigns import get_campaign_manager, CampaignStatus
 
             manager = get_campaign_manager()
-            now = datetime.utcnow()
+            now = utc_now()
 
             # Get all scheduled campaigns
             campaigns = manager.list(status=CampaignStatus.SCHEDULED, limit=100)
 
             for campaign in campaigns:
                 if campaign.scheduled_at:
-                    # Parse ISO format datetime (handles both 'Z' and '+00:00' formats)
-                    scheduled_str = campaign.scheduled_at.replace('Z', '+00:00')
-                    # Remove timezone for naive comparison with utcnow()
-                    if '+' in scheduled_str:
-                        scheduled_str = scheduled_str.split('+')[0]
-                    elif scheduled_str.endswith('-00:00'):
-                        scheduled_str = scheduled_str[:-6]
-                    scheduled_time = datetime.fromisoformat(scheduled_str)
-                    if scheduled_time <= now:
+                    scheduled_time = parse_datetime(campaign.scheduled_at)
+                    if scheduled_time and scheduled_time <= now:
                         logger.info(f"Auto-starting scheduled campaign: {campaign.id}")
                         try:
                             manager.start(campaign.id)
@@ -281,7 +276,7 @@ class Scheduler:
                     row = conn.execute("""
                         SELECT
                             COUNT(*) as total,
-                            SUM(CASE WHEN status NOT IN ('pending', 'queued') THEN 1 ELSE 0 END) as processed
+                            SUM(CASE WHEN status NOT IN ('pending', 'queued', 'processing', 'retrying') THEN 1 ELSE 0 END) as processed
                         FROM campaign_recipients
                         WHERE campaign_id = ?
                     """, (campaign.id,)).fetchone()
@@ -330,21 +325,24 @@ class Scheduler:
                     )
                 """)
 
-                # Get recent hard bounces from analytics
+                # Get recent hard bounces from the analytics event store. Soft
+                # bounces are temporary and must not suppress a recipient.
+                cutoff = utc_iso(utc_now() - timedelta(days=1))
                 rows = conn.execute("""
                     SELECT DISTINCT recipient
-                    FROM email_events
+                    FROM analytics_events
                     WHERE event_type = 'bounced'
-                    AND created_at > datetime('now', '-1 day')
+                    AND timestamp > ?
+                    AND recipient IS NOT NULL
                     AND recipient NOT IN (SELECT email FROM email_suppressions)
-                """).fetchall()
+                """, (cutoff,)).fetchall()
 
                 for row in rows:
                     email = row['recipient'] if isinstance(row, dict) else row[0]
                     conn.execute("""
                         INSERT OR IGNORE INTO email_suppressions (email, reason, source, created_at)
                         VALUES (?, 'hard_bounce', 'auto', ?)
-                    """, (email, datetime.utcnow().isoformat()))
+                    """, (email, utc_iso()))
 
                 conn.commit()
 
@@ -365,7 +363,7 @@ class Scheduler:
             if health.status == HealthStatus.UNHEALTHY:
                 logger.warning(f"System health: UNHEALTHY - {len([c for c in health.components if c.status != HealthStatus.HEALTHY])} components degraded")
             elif health.status == HealthStatus.DEGRADED:
-                logger.warning(f"System health: DEGRADED")
+                logger.warning("System health: DEGRADED")
 
         except Exception as e:
             logger.error(f"Health check error: {e}")
@@ -377,27 +375,11 @@ class Scheduler:
 
             queue = get_queue()
 
-            # Find jobs stuck in 'processing' for too long (>5 minutes)
-            with queue.db.connection() as conn:
-                stale_time = (datetime.utcnow() - timedelta(minutes=5)).isoformat()
-
-                rows = conn.execute("""
-                    SELECT id FROM email_jobs
-                    WHERE status = 'processing'
-                    AND started_at < ?
-                """, (stale_time,)).fetchall()
-
-                for row in rows:
-                    job_id = row['id'] if isinstance(row, dict) else row[0]
-                    # Reset to pending for retry
-                    conn.execute("""
-                        UPDATE email_jobs
-                        SET status = 'pending', started_at = NULL
-                        WHERE id = ?
-                    """, (job_id,))
-                    logger.warning(f"Recovered stale job: {job_id}")
-
-                conn.commit()
+            recovered = queue.jobs.recover_stale_jobs(
+                utc_now() - timedelta(seconds=settings.worker_lease_seconds)
+            )
+            if recovered:
+                logger.warning("Recovered %s stale jobs", recovered)
 
         except Exception as e:
             logger.error(f"Stale job recovery error: {e}")
@@ -406,11 +388,11 @@ class Scheduler:
     # Stats
     # =========================================================================
 
-    def stats(self) -> Dict[str, Any]:
+    def stats(self) -> dict[str, Any]:
         """Get scheduler statistics"""
         uptime = None
         if self._start_time:
-            uptime = (datetime.utcnow() - self._start_time).total_seconds()
+            uptime = (utc_now() - self._start_time).total_seconds()
 
         return {
             "running": self._running,
@@ -431,7 +413,7 @@ class Scheduler:
 # Global Instance
 # =============================================================================
 
-_scheduler: Optional[Scheduler] = None
+_scheduler: Scheduler | None = None
 
 
 def get_scheduler() -> Scheduler:

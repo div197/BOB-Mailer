@@ -1,340 +1,125 @@
-# CLAUDE.md - BOB Mailer v2.2.0 Ultimate Stable
+# BOB Mailer v3.0.0 — Agent Operating Guide
 
-**BOB = Break Ordinary Boundaries**
+BOB means **Break Ordinary Boundaries**. This file is the repository-local
+guide for agents working on the August 2026 v3 line.
 
-> Enterprise-Grade Autonomous Email System
-> Dedicated to: Surendra Singh Chouhan
-> Philosophy: Nishkaam Karma Yoga (Selfless Service)
+## Truth boundary
 
----
+The live source tree, tests, configuration schema, and provider documentation
+are authoritative. Keep these claims separate:
 
-## What BOB Mailer Actually Does
+- **Proven locally**: code-path behavior covered by `pytest`, Ruff, compile
+  checks, and isolated fake-transport tests.
+- **Operationally pending**: live ZeptoMail authentication, sender/domain
+  verification, DNS, provider quotas, public webhook delivery, and deployment
+  supervision.
+- **Never claim**: a real email was delivered unless a controlled live test
+  produced provider evidence.
 
-BOB Mailer is a **production-ready email system** that sends transactional emails via ZeptoMail (India region). It provides:
+Never request or paste credentials into source control, chat, test output,
+logs, memory, or commit messages. Use an untracked `.env` or an approved
+secret store. Any live send needs a separate explicit operational gate.
 
-### Fully Working Features
+## Runtime and verification
 
-| Feature | Status | Description |
-|---------|--------|-------------|
-| Direct Email Sending | **Working** | Send emails immediately via ZeptoMail API |
-| Queue-based Processing | **Working** | SQLite-backed job queue with priorities |
-| Background Worker | **Working** | Daemon that processes queued emails |
-| Automatic Retries | **Working** | Exponential backoff (3 retries, configurable) |
-| Rate Limiting | **Working** | Token bucket algorithm prevents API throttling |
-| Batch Sending | **Working** | Send multiple emails with personalization |
-| Template Support | **Working** | Markdown/HTML templates with Jinja2 |
-| Email Validation | **Working** | RFC 5322 compliant with typo detection |
-| Input Sanitization | **Working** | Security at all entry points |
-| Analytics Tracking | **Working** | Track sent, delivered, opened, clicked, bounced |
-| REST API Server | **Working** | No external dependencies (built-in http.server) |
-| CLI Interface | **Working** | 16 colorful commands |
-| Webhook Handler | **Working** | Process ZeptoMail delivery events |
-| Health Monitoring | **Working** | System health checks |
-| Audit Logging | **Working** | Comprehensive operation trail |
-| Autonomous Scheduler | **Working** | Background tasks for cleanup & monitoring |
-
-### Partially Working Features
-
-| Feature | Status | Notes |
-|---------|--------|-------|
-| Campaign Management | **Partial** | CRUD works, A/B execution needs testing |
-| Campaign Auto-start | **Partial** | Scheduler task exists, integration untested |
-
----
-
-## Technical Architecture
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                 BOB MAILER v2.2.0 ULTIMATE                       │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                  │
-│  INTERFACE LAYER                                                 │
-│  ┌─────────┐  ┌─────────┐  ┌──────────┐  ┌──────────┐          │
-│  │   CLI   │  │   API   │  │ WEBHOOKS │  │SCHEDULER │          │
-│  │(16 cmds)│  │(16 eps) │  │ (events) │  │(6 tasks) │          │
-│  └────┬────┘  └────┬────┘  └────┬─────┘  └────┬─────┘          │
-│       └────────────┴────────────┴─────────────┘                  │
-│                           │                                      │
-│  CORE LAYER               ▼                                      │
-│  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐        │
-│  │  QUEUE   │  │  SENDER  │  │  WORKER  │  │ CAMPAIGNS│        │
-│  │(priority)│  │ (retry)  │  │(graceful)│  │  (A/B)   │        │
-│  └────┬─────┘  └────┬─────┘  └────┬─────┘  └────┬─────┘        │
-│       └─────────────┴─────────────┴─────────────┘                │
-│                           │                                      │
-│  DATA LAYER               ▼                                      │
-│  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐        │
-│  │ DATABASE │  │TEMPLATES │  │VALIDATORS│  │  AUDIT   │        │
-│  │ (SQLite) │  │(Markdown)│  │ (RFC5322)│  │ (trail)  │        │
-│  └──────────┘  └──────────┘  └──────────┘  └──────────┘        │
-│                           │                                      │
-│                           ▼                                      │
-│                   ┌──────────────┐                               │
-│                   │  ZEPTOMAIL   │                               │
-│                   │ API (India)  │                               │
-│                   │ .zeptomail.in│                               │
-│                   └──────────────┘                               │
-└─────────────────────────────────────────────────────────────────┘
-```
-
----
-
-## Codebase Structure
-
-```
-BOB-Mailer/
-├── src/                      # Source code (~10,000 lines, 19 modules)
-│   ├── __init__.py           # Package exports + quick functions
-│   ├── config.py             # Pydantic configuration
-│   ├── database.py           # SQLite + repositories
-│   ├── queue.py              # Email queue system
-│   ├── sender.py             # ZeptoMailer client
-│   ├── worker.py             # Background worker daemon
-│   ├── templates.py          # Template manager
-│   ├── cli.py                # CLI (16 commands)
-│   ├── api.py                # REST API (16 endpoints)
-│   ├── exceptions.py         # Exception hierarchy (20+ types)
-│   ├── validators.py         # Email validation (RFC 5322)
-│   ├── sanitize.py           # Input sanitization
-│   ├── analytics.py          # Metrics tracking
-│   ├── health.py             # Health monitoring
-│   ├── preview.py            # Email preview/rendering
-│   ├── campaigns.py          # Campaign management
-│   ├── webhooks.py           # Webhook handler
-│   ├── scheduler.py          # Autonomous scheduler
-│   └── audit.py              # Audit logging
-├── tests/
-│   └── test_mailer.py        # 17 tests (all passing)
-├── docs/                     # Documentation
-├── templates/                # Email templates (auto-created)
-├── archive/                  # Outdated docs
-├── requirements.txt          # Dependencies
-├── .env.example              # Environment template
-├── CLAUDE.md                 # This file
-└── README.md                 # Project README
-```
-
----
-
-## Quick Reference
-
-### Send Email Immediately
-```python
-from src import send
-result = send(
-    to="user@example.com",
-    subject="Hello",
-    html="<h1>Welcome!</h1>"
-)
-print(f"Success: {result['success']}, ID: {result.get('request_id')}")
-```
-
-### Queue Email for Background Processing
-```python
-from src import enqueue, start_worker
-
-# Queue the email
-job = enqueue(
-    to="user@example.com",
-    subject="Hello",
-    html="<h1>Welcome!</h1>",
-    priority=3  # HIGH (1=CRITICAL, 5=NORMAL, 9=BULK)
-)
-
-# Start worker (in separate process/terminal)
-start_worker()
-```
-
-### CLI Commands
-```bash
-# Send immediately
-python -m src.cli send --to user@example.com --subject "Hi" --html "<p>Hello</p>"
-
-# Queue for worker
-python -m src.cli enqueue --to user@example.com --subject "Hi" --priority high
-
-# Start background worker
-python -m src.cli worker
-
-# Start REST API server
-python -m src.cli api --port 8080
-
-# Start autonomous scheduler
-python -m src.cli scheduler
-
-# Show system health
-python -m src.cli health --detailed
-
-# Show statistics
-python -m src.cli stats
-
-# Show analytics
-python -m src.cli analytics
-
-# View audit log
-python -m src.cli audit --stats
-
-# Send test email
-python -m src.cli test --to your@email.com
-
-# Show configuration
-python -m src.cli config
-
-# Show version
-python -m src.cli version
-```
-
-### REST API Endpoints
-```
-GET  /api/health              - Health check
-GET  /api/version             - Version info
-POST /api/send                - Send email
-POST /api/send/batch          - Send batch
-POST /api/queue/enqueue       - Queue email
-GET  /api/queue/stats         - Queue stats
-GET  /api/queue/jobs          - List jobs
-GET  /api/queue/jobs/:id      - Get job
-DELETE /api/queue/jobs/:id    - Cancel job
-GET  /api/analytics           - Analytics
-GET  /api/campaigns           - List campaigns
-POST /api/campaigns           - Create campaign
-GET  /api/campaigns/:id       - Get campaign
-POST /api/campaigns/:id/start - Start campaign
-POST /api/webhooks/zeptomail  - Handle webhook
-GET  /api/metrics             - Prometheus metrics
-```
-
----
-
-## Configuration
-
-### Required Environment Variables
-```bash
-ZEPOMAIL_API_KEY=your_zeptomail_send_mail_token  # REQUIRED
-```
-
-### Optional Environment Variables
-```bash
-# Sender
-ZEPOMAIL_FROM_EMAIL=sender@yourdomain.com
-ZEPOMAIL_FROM_NAME=Your App Name
-ZEPOMAIL_API_URL=https://api.zeptomail.in/v1.1/email  # India region
-
-# Tracking
-ENABLE_CLICK_TRACKING=True
-ENABLE_OPEN_TRACKING=True
-
-# Rate Limiting
-RATE_LIMIT_PER_SECOND=10
-RATE_LIMIT_PER_MINUTE=100
-RATE_LIMIT_PER_HOUR=1000
-
-# Retries
-MAX_RETRIES=3
-RETRY_DELAY=1.0
-RETRY_BACKOFF=2.0
-```
-
----
-
-## Email Job Flow
-
-```
-┌─────────┐     ┌──────────┐     ┌────────────┐     ┌───────────┐
-│ PENDING │────▶│PROCESSING│────▶│ COMPLETED  │     │           │
-└─────────┘     └──────────┘     └────────────┘     │  FAILED   │
-     │               │                               │(max retry)│
-     │               │                               └───────────┘
-     │               ▼                                     ▲
-     │          ┌─────────┐                               │
-     │          │ FAILED  │───(retry with backoff)───────┘
-     │          │(retry<3)│
-     │          └─────────┘
-     │               │
-     │               ▼
-     │          ┌───────────┐
-     └─────────▶│ SCHEDULED │ (if scheduled_at set)
-                └───────────┘
-```
-
----
-
-## Priority Levels
-
-| Level | Value | Use Case |
-|-------|-------|----------|
-| CRITICAL | 1 | Password resets, 2FA codes |
-| HIGH | 3 | Order confirmations, alerts |
-| NORMAL | 5 | Welcome emails, notifications |
-| LOW | 7 | Weekly digests, reports |
-| BULK | 9 | Newsletters, marketing |
-
----
-
-## Scheduler Tasks (Autonomous)
-
-| Task | Interval | Purpose |
-|------|----------|---------|
-| campaign_scheduler | 60s | Auto-start scheduled campaigns |
-| campaign_completion | 5m | Detect and mark completed campaigns |
-| job_cleanup | 1h | Delete old completed jobs |
-| bounce_processor | 5m | Add bounced emails to suppression |
-| health_monitor | 60s | Periodic health checks |
-| stale_job_recovery | 2m | Reset stuck processing jobs |
-
----
-
-## Database Tables
-
-| Table | Purpose |
-|-------|---------|
-| email_jobs | Queue of email jobs |
-| email_events | Delivery events (sent, opened, etc.) |
-| statistics | Aggregated stats |
-| rate_limits | Rate limiter state |
-| campaigns | Campaign definitions |
-| campaign_recipients | Per-recipient tracking |
-| campaign_variants | A/B test variants |
-| audit_log | Audit trail |
-| analytics_events | Analytics data |
-
----
-
-## Testing
+The release target is Python `>=3.14,<3.15`; the checked local runtime is
+Python 3.14.6. Use the lockfile and the project toolchain:
 
 ```bash
-# Run all 17 tests
-python tests/test_mailer.py
-
-# Send live test email
-python -m src.cli test --to your@email.com
+uv sync --extra dev
+uv run pytest -q
+uv run ruff check src tests
+uv run python -m compileall -q src tests
+uv run pip-audit -r requirements.txt
 ```
 
----
+Do not use Python 3.15 prerelease behavior as a release proof. Do not treat a
+provider endpoint DNS check as a successful send.
 
-## Important Notes
+## Architecture
 
-1. **ZeptoMail India Region**: API endpoint is `api.zeptomail.in` (not .com)
-2. **SQLite Only**: No Redis required - everything uses SQLite with WAL mode
-3. **Thread-Safe**: Database connections are thread-local
-4. **Graceful Shutdown**: Worker handles SIGINT/SIGTERM properly
-5. **psutil Optional**: Install for detailed system metrics in health checks
-6. **Test Email Default**: `recipient@example.com` (in sender.py)
+```text
+CLI / API / webhook ingress
+            ↓
+validation + sanitization + request identity
+            ↓
+SQLite repositories (WAL, FK, migrations, leases, receipt ledger)
+            ↓
+queue / campaign state machines / worker
+            ↓
+EmailProvider registry → ZeptoMail adapter today
+            ↓
+provider result + signed delivery webhooks + analytics evidence
+```
 
----
+The queue is at-least-once locally. Atomic claims and leases prevent concurrent
+workers from claiming one pending row, but cannot make an external POST
+exactly-once. Keep `client_reference` stable and add provider idempotency only
+through the adapter contract when supported.
 
-## Version Info
+## Important modules
 
-- **Version**: 2.2.0 Ultimate Stable
-- **Codename**: Autonomous
-- **Lines of Code**: ~10,000
-- **Modules**: 19
-- **CLI Commands**: 16
-- **API Endpoints**: 16
-- **Tests**: 17 (100% passing)
-- **Last Updated**: 26 January 2026
+| Module | Boundary |
+|---|---|
+| `src/config.py` | Pydantic settings, secure field repr, v3 defaults, legacy env aliases |
+| `src/providers.py` | `EmailProvider` protocol, registry, lazy provider factory |
+| `src/sender.py` | ZeptoMail HTTP adapter and provider payload contract |
+| `src/database.py` | SQLite schema, migrations, job leases, rate limits |
+| `src/queue.py` | validated enqueue, atomic dequeue, retry/cancel lifecycle |
+| `src/worker.py` | suppression check, provider submission, result accounting |
+| `src/webhooks.py` | ZeptoMail producer signature, payload normalization, dedup ledger |
+| `src/campaigns.py` | campaign/variant persistence and recipient state transitions |
+| `src/api.py` | authenticated agent-first JSON API, request/body/CORS controls |
+| `src/templates.py` | strict Jinja rendering, safe template paths, sanitized HTML |
+| `src/time_utils.py` | aware UTC serialization and legacy timestamp parsing |
 
----
+## Provider configuration
 
-**जय श्रीकृष्ण!**
+Use canonical names in new deployments:
+
+```dotenv
+EMAIL_PROVIDER=zeptomail
+ZEPTOMAIL_API_KEY=...
+ZEPTOMAIL_FROM_EMAIL=...
+ZEPTOMAIL_FROM_NAME=BOB Mailer
+ZEPTOMAIL_API_URL=https://api.zeptomail.in/v1.1/email
+```
+
+`ZEPOMAIL_*` is accepted only as a migration alias for the historical typo.
+The adapter must send the provider’s required `Authorization:
+zoho-enczapikey <token>` contract. Do not silently invent a second provider
+implementation inside queue, campaign, or API code; register an adapter in
+`src/providers.py`.
+
+## API and webhook security
+
+- API binds to `127.0.0.1` by default.
+- `/api/health/live`, `/api/health/ready`, and `/api/version` are public; other
+  operational routes require a Bearer token or `X-API-Key` when auth is on.
+- Request IDs are returned as `X-Request-ID`; errors are safe JSON and do not
+  expose provider tokens or tracebacks.
+- Body size and CORS origins are configured, not wildcarded by default.
+- ZeptoMail webhook signatures are required by default, timestamp-bounded, and
+  receipt-deduplicated. The raw body used for signature verification must be
+  preserved.
+
+## Change discipline
+
+1. Read the current implementation and tests before editing.
+2. Preserve migration compatibility for existing SQLite rows and old env names.
+3. Add a focused regression test for each state, security, or provider-shape
+   invariant changed.
+4. Run the complete local checks before claiming completion.
+5. Inspect `git diff` for secrets, accidental generated files, and version
+   drift. Keep `.env`, databases, `.venv`, and logs untracked.
+
+Avoid introducing Celery, Temporal, Redis, a web framework, or a frontend only
+because they are fashionable. The v3 research record explains when each could
+be justified by a measured workload.
+
+## Current release boundary
+
+This is v3.0.0, codename **Stithaprajna**. It is a verified local engineering
+baseline, not proof of live production delivery. See
+`docs/V3-ARCHITECTURE-RESEARCH.md` and `README.md` for the full research and
+operational gate ledger.

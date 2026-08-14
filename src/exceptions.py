@@ -5,7 +5,7 @@ Break Ordinary Boundaries
 Custom exception hierarchy for precise error handling
 """
 
-from typing import Optional, Dict, Any
+from typing import Any
 
 
 class BOBMailerError(Exception):
@@ -20,14 +20,14 @@ class BOBMailerError(Exception):
         self,
         message: str,
         code: str = "BOB_ERROR",
-        details: Optional[Dict[str, Any]] = None
+        details: dict[str, Any] | None = None
     ):
         self.message = message
         self.code = code
         self.details = details or {}
         super().__init__(self.message)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Convert exception to dictionary for API responses"""
         return {
             "error": True,
@@ -60,8 +60,8 @@ class MissingAPIKeyError(ConfigurationError):
 
     def __init__(self):
         super().__init__(
-            message="ZeptoMail API key not configured. Set ZEPOMAIL_API_KEY environment variable.",
-            field="ZEPOMAIL_API_KEY"
+            message="ZeptoMail API key not configured. Set ZEPTOMAIL_API_KEY environment variable.",
+            field="ZEPTOMAIL_API_KEY"
         )
 
 
@@ -158,7 +158,7 @@ class APIError(BOBMailerError):
         self,
         message: str,
         status_code: int = 0,
-        response: Dict = None,
+        response: dict = None,
         **kwargs
     ):
         super().__init__(
@@ -384,7 +384,7 @@ class WorkerNotRunningError(WorkerError):
 # Utility Functions
 # =============================================================================
 
-def raise_for_status(status_code: int, response: Dict = None):
+def raise_for_status(status_code: int, response: dict = None):
     """
     Raise appropriate exception based on HTTP status code
 

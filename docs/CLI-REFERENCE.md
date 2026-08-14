@@ -1,6 +1,7 @@
-# BOB Mailer - CLI Reference
+# BOB Mailer v3.0.0 - CLI Reference
 
-Complete reference for all 16 CLI commands.
+Reference for the v3 CLI commands. Use `uv run bob-mailer ...` after
+installation, or `python -m src.cli ...` from the repository root.
 
 ---
 
@@ -103,7 +104,7 @@ Start REST API server.
 python -m src.cli api [OPTIONS]
 
 Options:
-  --host, -H ADDRESS    Host to bind (default: 0.0.0.0)
+  --host, -H ADDRESS    Host to bind (default: 127.0.0.1)
   --port, -p PORT       Port number (default: 8080)
 ```
 
@@ -112,10 +113,14 @@ Options:
 python -m src.cli api --host 127.0.0.1 --port 3000
 ```
 
+The default bind is loopback. Configure `API_AUTH_TOKEN` for operational API
+routes; liveness, readiness, and version probes remain public. Use either
+`Authorization: Bearer <token>` or `X-API-Key: <token>` for protected calls.
+
 ---
 
 ### scheduler
-Start autonomous scheduler (v2.2.0).
+Start autonomous scheduler (v3.0.0).
 
 ```bash
 python -m src.cli scheduler [OPTIONS]
@@ -166,7 +171,7 @@ python -m src.cli stats
 ```
 
 Displays:
-- Total jobs by status (pending, processing, completed, failed)
+- Total jobs by status (pending, processing, submitted, failed)
 - Last 7 days performance metrics
 - Visual bar charts
 
@@ -187,7 +192,7 @@ Displays:
 ---
 
 ### audit
-View audit log (v2.2.0).
+View audit log (v3.0.0).
 
 ```bash
 python -m src.cli audit [OPTIONS]
@@ -221,7 +226,7 @@ Send test email.
 python -m src.cli test [OPTIONS]
 
 Options:
-  --to, -t EMAIL    Test recipient (default: recipient@example.com)
+  --to, -t EMAIL    Approved test recipient (required)
 ```
 
 **Example:**
@@ -238,7 +243,8 @@ Show current configuration.
 python -m src.cli config
 ```
 
-Displays all settings: API credentials, tracking, rate limits, retries.
+Displays non-secret settings and whether credentials are configured. Secret
+values are never printed.
 
 ---
 
@@ -369,4 +375,4 @@ python -m src.cli worker
 
 ---
 
-*BOB Mailer v2.2.0 Ultimate Stable*
+*BOB Mailer v3.0.0 — Stithaprajna*
