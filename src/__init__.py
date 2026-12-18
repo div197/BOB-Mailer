@@ -53,6 +53,7 @@ from .exceptions import (
     ValidationError,
     InvalidEmailError,
     InvalidContentError,
+    IdempotencyConflictError,
     APIError,
     RateLimitError,
     AuthenticationError,
@@ -86,6 +87,7 @@ from .validators import (
 # =============================================================================
 from .sender import ZeptoMailer, Mailer, create_mailer
 from .providers import EmailProvider, ProviderRegistry, get_provider, provider_registry
+from .providers_smtp import SMTPMailer
 
 # =============================================================================
 # Templates
@@ -110,9 +112,13 @@ from .queue import EmailQueue, get_queue, JobPriority
 # =============================================================================
 from .database import (
     Database,
+    EmailEvent,
     EmailJob,
+    EventRepository,
     JobStatus,
     JobRepository,
+    TemplateArtifactRepository,
+    get_artifact_repository,
     get_database,
     get_job_repository,
     get_rate_limiter,
@@ -181,11 +187,21 @@ from .webhooks import (
 )
 
 # =============================================================================
-# API Server
+# API Server & Unified Supervisor
 # =============================================================================
 from .api import (
     BOBAPIServer,
     run_server,
+)
+from .supervisor import (
+    BOBSupervisor,
+    validate_deployment_config,
+)
+from .mcp_server import BOBMCPServer
+from .unsubscribe import (
+    build_rfc8058_headers,
+    generate_unsubscribe_token,
+    verify_unsubscribe_token,
 )
 
 # =============================================================================
@@ -252,6 +268,7 @@ __all__ = [
     "ValidationError",
     "InvalidEmailError",
     "InvalidContentError",
+    "IdempotencyConflictError",
     "APIError",
     "RateLimitError",
     "AuthenticationError",
@@ -277,6 +294,7 @@ __all__ = [
 
     # Mailer
     "ZeptoMailer",
+    "SMTPMailer",
     "Mailer",
     "create_mailer",
     "EmailProvider",
@@ -300,9 +318,13 @@ __all__ = [
 
     # Database
     "Database",
+    "EmailEvent",
     "EmailJob",
+    "EventRepository",
     "JobStatus",
     "JobRepository",
+    "TemplateArtifactRepository",
+    "get_artifact_repository",
     "get_database",
     "get_job_repository",
     "get_rate_limiter",
@@ -348,9 +370,15 @@ __all__ = [
     "WebhookServer",
     "get_webhook_handler",
 
-    # API
+    # API & Supervisor
     "BOBAPIServer",
     "run_server",
+    "BOBSupervisor",
+    "validate_deployment_config",
+    "BOBMCPServer",
+    "generate_unsubscribe_token",
+    "verify_unsubscribe_token",
+    "build_rfc8058_headers",
 
     # Scheduler (v3.0.0)
     "Scheduler",
@@ -385,7 +413,6 @@ __all__ = [
     "enqueue",
     "start_worker",
     "start_api",
-    "start_scheduler",
 ]
 
 

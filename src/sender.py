@@ -19,11 +19,6 @@ from .config import settings
 from .exceptions import ValidationError
 from .sanitize import sanitize_email_request
 
-# Configure logging
-logging.basicConfig(
-    level=getattr(logging, settings.log_level),
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
 logger = logging.getLogger(__name__)
 
 
@@ -65,7 +60,10 @@ class ZeptoMailer:
         Raises:
             ValueError: If API key not configured
         """
-        self.api_key = api_key or settings.zeptomail_api_key
+        raw_key = (api_key or settings.zeptomail_api_key or "").strip()
+        if raw_key.lower().startswith("zoho-enczapikey "):
+            raw_key = raw_key[len("zoho-enczapikey "):].strip()
+        self.api_key = raw_key
         self.from_email = from_email or settings.zeptomail_from_email
         self.from_name = from_name or settings.zeptomail_from_name
         self.api_url = settings.zeptomail_api_url
@@ -120,6 +118,8 @@ class ZeptoMailer:
         track_opens: bool | None = None,
         client_reference: str | None = None,
         attachments: list[dict[str, Any]] | None = None,
+        list_unsubscribe: str | None = None,
+        list_unsubscribe_post: bool = False,
         retry: bool = True
     ) -> dict[str, Any]:
         """
@@ -169,6 +169,10 @@ class ZeptoMailer:
             cc=cc,
             bcc=bcc,
             attachments=attachments,
+            from_email=from_email,
+            from_name=from_name,
+            reply_to=reply_to,
+            client_reference=client_reference,
         )
         if not validation.valid:
             raise ValidationError(
@@ -186,6 +190,10 @@ class ZeptoMailer:
         cc = clean.get('cc', cc)
         bcc = clean.get('bcc', bcc)
         attachments = clean.get('attachments', attachments)
+        from_email = clean.get('from_email', from_email)
+        from_name = clean.get('from_name', from_name)
+        reply_to = clean.get('reply_to', reply_to)
+        client_reference = clean.get('client_reference', client_reference)
 
         # Build payload
         payload = self._build_payload(
@@ -201,7 +209,9 @@ class ZeptoMailer:
             track_clicks=track_clicks,
             track_opens=track_opens,
             client_reference=client_reference,
-            attachments=attachments
+            attachments=attachments,
+            list_unsubscribe=list_unsubscribe,
+            list_unsubscribe_post=list_unsubscribe_post,
         )
 
         # Send with retry logic
@@ -296,7 +306,9 @@ class ZeptoMailer:
         track_clicks: bool | None = None,
         track_opens: bool | None = None,
         client_reference: str | None = None,
-        attachments: list[dict[str, Any]] | None = None
+        attachments: list[dict[str, Any]] | None = None,
+        list_unsubscribe: str | None = None,
+        list_unsubscribe_post: bool = False,
     ) -> dict[str, Any]:
         """Build ZeptoMail API request payload"""
 
@@ -358,6 +370,13 @@ class ZeptoMailer:
         # Attachments
         if attachments:
             payload["attachments"] = attachments
+
+        # Optional RFC 8058 one-click unsubscribe headers
+        if list_unsubscribe:
+            mime_headers = {"List-Unsubscribe": list_unsubscribe}
+            if list_unsubscribe_post:
+                mime_headers["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
+            payload["mime_headers"] = mime_headers
 
         return payload
 
@@ -468,8 +487,14 @@ class ZeptoMailer:
                     result["data"] = json_response.get("data", [])
                     result["message"] = json_response.get("message", "Success")
 
-                    # Extract request_id
-                    if result["data"] and isinstance(result["data"], list):
+                    # Extract request_id (top-level or first data item)
+                    result["request_id"] = json_response.get("request_id")
+                    if (
+                        not result["request_id"]
+                        and result["data"]
+                        and isinstance(result["data"], list)
+                        and isinstance(result["data"][0], dict)
+                    ):
                         result["request_id"] = result["data"][0].get("request_id")
                 else:
                     result["error"] = json_response.get("error", {})

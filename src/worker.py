@@ -5,6 +5,7 @@ Break Ordinary Boundaries
 Background worker for processing email queue
 """
 
+import inspect
 import time
 import signal
 import threading
@@ -13,6 +14,7 @@ import uuid
 from collections.abc import Callable
 from datetime import datetime
 
+from .config import settings
 from .providers import EmailProvider, get_provider
 from .queue import get_queue, EmailQueue
 from .database import EmailJob
@@ -45,8 +47,8 @@ class Worker:
         self,
         queue: EmailQueue | None = None,
         mailer: EmailProvider | None = None,
-        poll_interval: float = 1.0,
-        max_jobs_per_cycle: int = 10
+        poll_interval: float | None = None,
+        max_jobs_per_cycle: int | None = None
     ):
         """
         Initialize worker
@@ -54,13 +56,17 @@ class Worker:
         Args:
             queue: Email queue (uses global if None)
             mailer: EmailProvider instance (creates the configured provider if None)
-            poll_interval: Seconds between queue checks
-            max_jobs_per_cycle: Max jobs to process per cycle
+            poll_interval: Seconds between queue checks (defaults to settings.worker_poll_interval)
+            max_jobs_per_cycle: Max jobs to process per cycle (defaults to settings.worker_max_jobs_per_cycle)
         """
         self.queue = queue or get_queue()
         self.mailer = mailer
-        self.poll_interval = poll_interval
-        self.max_jobs_per_cycle = max_jobs_per_cycle
+        self.poll_interval = settings.worker_poll_interval if poll_interval is None else poll_interval
+        self.max_jobs_per_cycle = (
+            settings.worker_max_jobs_per_cycle
+            if max_jobs_per_cycle is None
+            else max_jobs_per_cycle
+        )
         self.worker_id = f"worker-{uuid.uuid4()}"
 
         self._running = False
@@ -182,11 +188,12 @@ class Worker:
                 logger.error(f"Worker loop error: {e}")
                 time.sleep(self.poll_interval)
 
-    def _check_suppression(self, emails: list) -> list:
+    def _check_suppression(self, emails: list[str] | None) -> list[str]:
         """Check if any emails are in suppression list, return non-suppressed ones"""
+        if not emails:
+            return []
         try:
-            from .database import get_database
-            db = get_database()
+            db = self.queue.db
 
             with db.connection() as conn:
                 # Check if suppression table exists
@@ -195,14 +202,14 @@ class Worker:
                     WHERE type='table' AND name='email_suppressions'
                 """)
                 if not cursor.fetchone():
-                    return emails  # Table doesn't exist, allow all
+                    return list(emails)  # Table doesn't exist, allow all
 
-                # Filter out suppressed emails
+                # Filter out suppressed emails (case-insensitive)
                 non_suppressed = []
                 for email in emails:
                     cursor = conn.execute(
-                        "SELECT email FROM email_suppressions WHERE email = ?",
-                        (email.lower(),)
+                        "SELECT email FROM email_suppressions WHERE LOWER(email) = ?",
+                        (email.strip().lower(),)
                     )
                     if not cursor.fetchone():
                         non_suppressed.append(email)
@@ -212,41 +219,109 @@ class Worker:
                 return non_suppressed
         except Exception as e:
             logger.warning(f"Suppression check failed: {e}, allowing all")
-            return emails
+            return list(emails)
+
+    def _supports_retry_kwarg(self) -> bool:
+        """Return whether the active provider's send() accepts retry=False."""
+        try:
+            sig = inspect.signature(self.mailer.send)
+        except (TypeError, ValueError):
+            return False
+        for name, param in sig.parameters.items():
+            if name == "retry" or param.kind == inspect.Parameter.VAR_KEYWORD:
+                return True
+        return False
+
+    def _record_metric(self, name: str, labels: dict[str, str] | None = None) -> None:
+        try:
+            from .health import get_metrics
+            get_metrics().increment(name, labels=labels)
+        except Exception:
+            pass
+
+    def _record_audit(self, action_kind: str, job: EmailJob, **kwargs) -> None:
+        try:
+            from .audit import AuditAction, get_audit_logger_for_db
+            audit_log = get_audit_logger_for_db(self.queue.db.db_path)
+            recipient_summary = ", ".join(job.to[:3])
+            if action_kind == "submitted":
+                audit_log.log_email_sent(
+                    recipient=recipient_summary,
+                    subject=job.subject,
+                    request_id=kwargs.get("request_id"),
+                    job_id=job.id,
+                    provider=settings.email_provider,
+                )
+            elif action_kind == "suppressed":
+                audit_log.log_queue_operation(
+                    AuditAction.QUEUE_COMPLETE,
+                    job.id,
+                    f"Job {job.id[:8]} skipped: all recipients suppressed",
+                    suppressed=True,
+                )
+            elif action_kind == "failed":
+                audit_log.log_email_failed(
+                    recipient=recipient_summary,
+                    error=str(kwargs.get("error", "Unknown error")),
+                    job_id=job.id,
+                    provider=settings.email_provider,
+                )
+        except Exception:
+            pass
 
     def _process_job(self, job: EmailJob):
         """Process single job"""
         logger.info(f"Processing job {job.id[:8]} -> {job.to}")
 
         try:
-            # Check suppression list
+            # Check suppression list across To, CC, and BCC recipients
             recipients = self._check_suppression(job.to)
+            filtered_cc = self._check_suppression(job.cc) if job.cc else None
+            filtered_bcc = self._check_suppression(job.bcc) if job.bcc else None
+
             if not recipients:
-                # All recipients suppressed
+                # All primary recipients suppressed; do not call provider
                 logger.info(f"Job {job.id[:8]} - all recipients suppressed, skipping")
-                self.queue.complete(job, result={'success': True, 'message': 'All recipients suppressed'})
+                self.queue.complete(
+                    job,
+                    result={
+                        'success': True,
+                        'suppressed': True,
+                        'provider_called': False,
+                        'message': 'All recipients suppressed',
+                    },
+                )
+                self._record_metric("emails_suppressed_total", {"provider": settings.email_provider})
+                self._record_audit("suppressed", job)
                 return
 
-            # Send email (with filtered recipients)
-            result = self.mailer.send(
-                to=recipients,
-                subject=job.subject,
-                html=job.html,
-                text=job.text,
-                from_email=job.from_email,
-                from_name=job.from_name,
-                cc=job.cc,
-                bcc=job.bcc,
-                reply_to=job.reply_to,
-                track_clicks=job.track_clicks,
-                track_opens=job.track_opens,
-                client_reference=job.client_reference or job.id,
-                attachments=job.attachments
-            )
+            send_kwargs = {
+                "to": recipients,
+                "subject": job.subject,
+                "html": job.html,
+                "text": job.text,
+                "from_email": job.from_email,
+                "from_name": job.from_name,
+                "cc": filtered_cc or None,
+                "bcc": filtered_bcc or None,
+                "reply_to": job.reply_to,
+                "track_clicks": job.track_clicks,
+                "track_opens": job.track_opens,
+                "client_reference": job.client_reference or job.id,
+                "attachments": job.attachments,
+            }
+            # Let the durable queue own retry scheduling instead of multiplying
+            # synchronous provider retries inside a single worker lease.
+            if self._supports_retry_kwarg():
+                send_kwargs["retry"] = False
+
+            result = self.mailer.send(**send_kwargs)
 
             if result['success']:
                 self.queue.complete(job, result=result, request_id=result.get('request_id'))
                 self._jobs_processed += 1
+                self._record_metric("emails_submitted_total", {"provider": settings.email_provider})
+                self._record_audit("submitted", job, request_id=result.get('request_id'))
 
                 # Provider webhooks are not guaranteed to include a sent
                 # event, so record the accepted send locally as well.
@@ -262,8 +337,13 @@ class Worker:
                     self._on_job_complete(job, result)
             else:
                 error_msg = result.get('message', 'Unknown error')
-                self.queue.fail(job, error_msg)
+                status_code = int(result.get('status_code') or 0)
+                # Fast-fail permanent 4xx client errors (except 429 rate-limit)
+                should_retry = not (400 <= status_code < 500 and status_code != 429)
+                self.queue.fail(job, error_msg, retry=should_retry)
                 self._jobs_failed += 1
+                self._record_metric("emails_failed_total", {"provider": settings.email_provider})
+                self._record_audit("failed", job, error=error_msg)
 
                 if self._on_job_error:
                     self._on_job_error(job, error_msg)
@@ -273,6 +353,7 @@ class Worker:
             logger.error(f"Job {job.id[:8]} exception: {error_msg}")
             self.queue.fail(job, error_msg)
             self._jobs_failed += 1
+            self._record_metric("emails_failed_total", {"provider": settings.email_provider})
 
             if self._on_job_error:
                 self._on_job_error(job, error_msg)

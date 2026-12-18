@@ -6,20 +6,24 @@ Lightweight REST API for BOB Mailer
 Uses Python's built-in http.server (no Flask/FastAPI dependency)
 """
 
+from collections import deque
 import json
 import html
 import logging
 import re
 import secrets
+import signal
 import threading
+import time
 import uuid
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs, unquote_plus
+from urllib.parse import urlparse, parse_qs, unquote, unquote_plus
 from typing import Any
 from collections.abc import Callable
 
 from .config import settings
-from .exceptions import ValidationError
+from .exceptions import IdempotencyConflictError, QueueFullError, ValidationError
+from .template_artifacts import TemplateArtifact, TemplateArtifactError
 from .time_utils import utc_iso
 
 logger = logging.getLogger(__name__)
@@ -172,16 +176,20 @@ class Request:
             raise RequestError('Request body exceeds configured limit', 413, 'BODY_TOO_LARGE')
         self.raw_body = handler.rfile.read(content_length) if content_length > 0 else b''
 
-        # Parse JSON body
+        # Parse JSON body (keep standard non-JSON form-urlencoded bodies like RFC 8058 intact)
         self._json = None
         self.json_error: str | None = None
         content_type = self.get_header('Content-Type', '').lower()
-        if self.raw_body and ('application/json' in content_type or 'application/x-www-form-urlencoded' in content_type):
+        if self.raw_body and 'application/json' in content_type:
+            try:
+                self._json = json.loads(self.raw_body.decode('utf-8'))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self.json_error = str(exc)
+        elif self.raw_body and 'application/x-www-form-urlencoded' in content_type:
             try:
                 decoded = self.raw_body.decode('utf-8')
                 if decoded.startswith('data='):
-                    decoded = unquote_plus(decoded.split('=', 1)[1])
-                self._json = json.loads(decoded)
+                    self._json = json.loads(unquote_plus(decoded.split('=', 1)[1]))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 self.json_error = str(exc)
 
@@ -212,12 +220,54 @@ class Request:
 router = Router()
 
 
+class _APIRateLimiter:
+    """In-memory per-client 60-second sliding-window API rate limiter."""
+
+    def __init__(self):
+        self._buckets: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key: str, limit_per_minute: int) -> bool:
+        if limit_per_minute <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - 60.0
+        with self._lock:
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                bucket = deque()
+                self._buckets[key] = bucket
+            while bucket and bucket[0] < cutoff:
+                bucket.popleft()
+            if len(bucket) >= limit_per_minute:
+                return False
+            bucket.append(now)
+            return True
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+
+api_rate_limiter = _APIRateLimiter()
+
+
 class BOBAPIHandler(BaseHTTPRequestHandler):
     """BOB Mailer API request handler"""
 
     server_version = 'BOB-Mailer/3.0'
 
-    PUBLIC_PATHS = {'/api/health/live', '/api/health/ready', '/api/version'}
+    PUBLIC_PATHS = {
+        '/api/health/live',
+        '/api/health/ready',
+        '/api/version',
+        '/api/openapi.json',
+    }
+    SIGNED_WEBHOOK_PATHS = {'/api/webhooks/zeptomail'}
+
+    def setup(self):
+        self.timeout = max(1.0, float(settings.api_request_timeout))
+        super().setup()
 
     def do_GET(self):
         self._handle_request()
@@ -247,6 +297,14 @@ class BOBAPIHandler(BaseHTTPRequestHandler):
                 body, status, headers = error_response(
                     'Malformed JSON request body', 400, 'MALFORMED_JSON', request.request_id
                 )
+                self._write_response(body, status, headers, request)
+                return
+
+            if not self._rate_limit_ok(request):
+                body, status, headers = error_response(
+                    'API rate limit exceeded', 429, 'RATE_LIMITED', request.request_id
+                )
+                headers['Retry-After'] = '60'
                 self._write_response(body, status, headers, request)
                 return
 
@@ -290,9 +348,24 @@ class BOBAPIHandler(BaseHTTPRequestHandler):
             )
             self._write_response(body, status, headers, request)
 
+    def _rate_limit_ok(self, request: Request) -> bool:
+        """Apply per-client API rate limiting while exempting probes and signed webhooks."""
+        if (
+            request.path in self.PUBLIC_PATHS
+            or request.path in self.SIGNED_WEBHOOK_PATHS
+            or request.path.startswith('/api/unsubscribe/')
+        ):
+            return True
+        client_key = self.client_address[0] if self.client_address else 'local'
+        return api_rate_limiter.allow(client_key, settings.api_rate_limit_per_minute)
+
     def _authorize(self, request: Request) -> tuple[bool, int, str]:
-        """Authorize API routes without weakening signed webhook ingress."""
-        if request.path in self.PUBLIC_PATHS or request.path.startswith('/api/webhooks/'):
+        """Authorize API routes without weakening signed webhook or RFC 8058 ingress."""
+        if (
+            request.path in self.PUBLIC_PATHS
+            or request.path in self.SIGNED_WEBHOOK_PATHS
+            or request.path.startswith('/api/unsubscribe/')
+        ):
             return True, 200, ''
         if not settings.api_auth_required:
             return True, 200, ''
@@ -323,6 +396,17 @@ class BOBAPIHandler(BaseHTTPRequestHandler):
             self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
+        try:
+            from .health import get_metrics
+            get_metrics().increment(
+                "api_requests_total",
+                labels={
+                    "method": request.method if request else self.command,
+                    "status": str(status),
+                },
+            )
+        except Exception:
+            pass
 
     def _send_cors_headers(self):
         """Send allowlisted CORS headers."""
@@ -334,7 +418,7 @@ class BOBAPIHandler(BaseHTTPRequestHandler):
             self.send_header('Access-Control-Allow-Origin', origin)
             self.send_header('Vary', 'Origin')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, Idempotency-Key')
 
     def log_message(self, format, *args):
         """Log request"""
@@ -390,6 +474,97 @@ def version_info(request: Request):
         'name': 'BOB Mailer',
         'philosophy': 'Nishkaam Karma Yoga'
     })
+
+
+@router.get('/api/openapi.json')
+def openapi_spec(request: Request):
+    """Machine-readable OpenAPI 3.1.0 contract for agents and SDK generators."""
+    from . import __version__
+    spec = {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "BOB Mailer API",
+            "version": __version__,
+            "description": (
+                "Local-first, agent-first transactional email delivery API with durable SQLite "
+                "queueing, Idempotency-Key deduplication, immutable Template Artifact v1 provenance, "
+                "dead-letter replay, signed webhook outbox, campaigns, analytics, and Prometheus metrics."
+            ),
+        },
+        "components": {
+            "securitySchemes": {
+                "BearerAuth": {"type": "http", "scheme": "bearer"},
+                "ApiKeyAuth": {"type": "apiKey", "in": "header", "name": "X-API-Key"},
+            }
+        },
+        "security": [{"BearerAuth": []}, {"ApiKeyAuth": []}],
+        "paths": {
+            "/api/health/live": {"get": {"summary": "Public liveness probe", "security": []}},
+            "/api/health/ready": {"get": {"summary": "Public readiness probe", "security": []}},
+            "/api/health": {"get": {"summary": "Authenticated detailed health report"}},
+            "/api/version": {"get": {"summary": "Public version metadata", "security": []}},
+            "/api/openapi.json": {"get": {"summary": "OpenAPI 3.1 specification", "security": []}},
+            "/api/send": {"post": {"summary": "Immediate provider submission"}},
+            "/api/send/batch": {"post": {"summary": "Immediate batch provider submission"}},
+            "/api/queue/enqueue": {
+                "post": {
+                    "summary": "Persist an email job into the durable queue",
+                    "parameters": [
+                        {
+                            "name": "Idempotency-Key",
+                            "in": "header",
+                            "required": False,
+                            "schema": {"type": "string", "maxLength": 128},
+                            "description": "Deduplicates retries with identical payload; returns 409 on payload conflict.",
+                        }
+                    ],
+                }
+            },
+            "/api/queue/stats": {"get": {"summary": "Queue counts and recent submission rate"}},
+            "/api/queue/jobs": {"get": {"summary": "List queued jobs with status/limit/offset"}},
+            "/api/queue/jobs/{job_id}": {
+                "get": {"summary": "Inspect one queued job including artifact provenance"},
+                "delete": {"summary": "Cancel a pending or scheduled job"},
+            },
+            "/api/queue/jobs/{job_id}/events": {"get": {"summary": "Inspect ordered per-job lifecycle timeline"}},
+            "/api/queue/jobs/{job_id}/retry": {"post": {"summary": "Replay a permanently failed (DLQ) job"}},
+            "/api/queue/dlq": {"get": {"summary": "List permanently failed (dead-letter) jobs"}},
+            "/api/analytics": {"get": {"summary": "Aggregated delivery and engagement metrics"}},
+            "/api/campaigns": {
+                "get": {"summary": "List campaigns"},
+                "post": {"summary": "Create a draft campaign"},
+            },
+            "/api/campaigns/{campaign_id}": {
+                "get": {"summary": "Inspect campaign state and metrics"},
+                "delete": {"summary": "Delete a non-running campaign"},
+            },
+            "/api/campaigns/{campaign_id}/start": {"post": {"summary": "Start a draft/scheduled campaign"}},
+            "/api/campaigns/{campaign_id}/pause": {"post": {"summary": "Pause a running campaign"}},
+            "/api/campaigns/{campaign_id}/resume": {"post": {"summary": "Resume a paused campaign"}},
+            "/api/webhooks/zeptomail": {
+                "post": {
+                    "summary": "Signed ZeptoMail webhook ingress (producer-signature HMAC-SHA256)",
+                    "security": [],
+                }
+            },
+            "/api/webhooks/outbox": {"get": {"summary": "Durable webhook callback outbox status counts"}},
+            "/api/artifacts": {
+                "get": {"summary": "List published immutable Template Artifact v1 revisions"},
+                "post": {"summary": "Publish a new immutable Template Artifact v1 revision"},
+            },
+            "/api/artifacts/{artifact_id}": {
+                "get": {"summary": "Inspect latest or specific immutable Template Artifact v1 revision"},
+            },
+            "/api/unsubscribe/{token}": {
+                "post": {
+                    "summary": "Public RFC 8058 one-click unsubscribe endpoint (HMAC-signed token)",
+                    "security": [],
+                }
+            },
+            "/api/metrics": {"get": {"summary": "Prometheus text exposition metrics"}},
+        },
+    }
+    return json_response(spec, 200)
 
 
 # Email Sending
@@ -498,6 +673,8 @@ def send_batch(request: Request):
             'results': results
         })
 
+    except ValidationError as exc:
+        return error_response(exc.message, 400, 'INVALID_EMAIL_REQUEST')
     except ValueError:
         return error_response('Email provider is not configured', 503, 'PROVIDER_NOT_CONFIGURED')
     except Exception:
@@ -522,6 +699,11 @@ def enqueue_email(request: Request):
         from .queue import get_queue
 
         queue = get_queue()
+        metadata = dict(data.get('metadata') or {})
+        metadata.setdefault('http_request_id', request.request_id)
+        get_header = getattr(request, 'get_header', None)
+        idempotency_key = (get_header('Idempotency-Key') if callable(get_header) else None) or data.get('idempotency_key')
+
         job = queue.enqueue(
             to=data['to'],
             subject=data['subject'],
@@ -544,18 +726,41 @@ def enqueue_email(request: Request):
             track_opens=data.get('track_opens', True),
             client_reference=data.get('client_reference'),
             tags=data.get('tags'),
-            metadata=data.get('metadata'),
-            request_id=request.request_id,
+            metadata=metadata,
+            idempotency_key=idempotency_key,
         )
+        replayed = bool(getattr(job, '_idempotent_replayed', False))
 
-        return success_response({
+        if not replayed:
+            try:
+                from .audit import AuditAction, get_audit_logger_for_db
+                get_audit_logger_for_db(queue.db.db_path).log_queue_operation(
+                    AuditAction.QUEUE_ENQUEUE,
+                    job.id,
+                    f"Enqueued email job {job.id[:8]} via API",
+                    request_id=request.request_id,
+                    recipient_count=len(job.to),
+                    template_artifact_id=job.template_artifact_id,
+                )
+            except Exception:
+                pass
+
+        body, status_code, headers = success_response({
             'job_id': job.id,
             'status': job.status,
+            'idempotent_replayed': replayed,
             'template_artifact_id': job.template_artifact_id,
             'template_artifact_revision': job.template_artifact_revision,
             'template_artifact_sha256': job.template_artifact_sha256,
-        }, 'Email queued successfully')
+        }, 'Email already queued (idempotent replay)' if replayed else 'Email queued successfully')
+        if replayed:
+            headers['X-Idempotent-Replayed'] = 'true'
+        return body, status_code, headers
 
+    except IdempotencyConflictError as exc:
+        return error_response(exc.message, 409, 'IDEMPOTENCY_CONFLICT')
+    except QueueFullError as exc:
+        return error_response(exc.message, 503, 'QUEUE_FULL')
     except ValidationError as exc:
         return error_response(exc.message, 400, 'INVALID_QUEUE_REQUEST')
     except (KeyError, TypeError, ValueError) as exc:
@@ -589,9 +794,10 @@ def list_jobs(request: Request):
 
         queue = get_queue()
         status = request.get_param('status')
-        limit = int(request.get_param('limit', 50))
+        limit = max(1, min(500, int(request.get_param('limit', 50))))
+        offset = max(0, int(request.get_param('offset', 0)))
 
-        jobs = queue.get_jobs(status=status, limit=limit)
+        jobs = queue.get_jobs(status=status, limit=limit, offset=offset)
 
         return success_response({
             'jobs': [
@@ -654,6 +860,91 @@ def get_job(request: Request, job_id: str):
         return error_response('Queue job unavailable', 500, 'QUEUE_ERROR')
 
 
+@router.get('/api/queue/jobs/:job_id/events')
+def get_job_events(request: Request, job_id: str):
+    """Get ordered lifecycle events for a job."""
+    try:
+        from .queue import get_queue
+
+        queue = get_queue()
+        job = queue.get_job(job_id)
+        if not job:
+            return error_response('Job not found', 404, 'NOT_FOUND')
+        events = queue.get_job_events(job_id)
+        return success_response({
+            'job_id': job_id,
+            'events': [
+                {
+                    'id': e.id,
+                    'event_type': e.event_type,
+                    'timestamp': e.timestamp,
+                    'recipient': e.recipient,
+                    'metadata': e.metadata or {},
+                }
+                for e in events
+            ],
+            'total': len(events),
+        })
+    except Exception:
+        logger.exception("Job timeline lookup failed")
+        return error_response('Job events unavailable', 500, 'QUEUE_ERROR')
+
+
+@router.get('/api/queue/dlq')
+def list_dead_letter_jobs(request: Request):
+    """List permanently failed (dead-letter) jobs."""
+    try:
+        from .queue import get_queue
+
+        queue = get_queue()
+        limit = max(1, min(500, int(request.get_param('limit', 50))))
+        offset = max(0, int(request.get_param('offset', 0)))
+        jobs = queue.list_dead_letter(limit=limit, offset=offset)
+        return success_response({
+            'jobs': [
+                {
+                    'id': j.id,
+                    'to': j.to,
+                    'subject': j.subject,
+                    'retries': j.retries,
+                    'max_retries': j.max_retries,
+                    'error': j.error,
+                    'created_at': j.created_at,
+                    'completed_at': j.completed_at,
+                }
+                for j in jobs
+            ],
+            'total': len(jobs),
+        })
+    except (TypeError, ValueError):
+        return error_response('Invalid DLQ parameters', 400, 'INVALID_PARAMETERS')
+    except Exception:
+        logger.exception("DLQ listing failed")
+        return error_response('DLQ unavailable', 500, 'QUEUE_ERROR')
+
+
+@router.post('/api/queue/jobs/:job_id/retry')
+def retry_dead_letter_job(request: Request, job_id: str):
+    """Replay a permanently failed job back into the pending queue."""
+    try:
+        from .queue import get_queue
+
+        queue = get_queue()
+        job = queue.replay_dead_letter(job_id)
+        if not job:
+            return error_response('Job not found', 404, 'NOT_FOUND')
+        return success_response({
+            'job_id': job.id,
+            'status': job.status,
+            'retries': job.retries,
+        }, 'Dead-letter job replayed to pending')
+    except ValidationError as exc:
+        return error_response(exc.message, 400, 'INVALID_JOB_STATE')
+    except Exception:
+        logger.exception("DLQ replay failed")
+        return error_response('Job could not be replayed', 500, 'QUEUE_ERROR')
+
+
 @router.delete('/api/queue/jobs/:job_id')
 def cancel_job(request: Request, job_id: str):
     """Cancel a job"""
@@ -679,7 +970,7 @@ def get_analytics(request: Request):
         from .analytics import get_analytics
 
         analytics = get_analytics()
-        days = int(request.get_param('days', 7))
+        days = max(0, min(3650, int(request.get_param('days', 7))))
         metrics = analytics.get_metrics(days=days)
 
         return success_response({
@@ -710,8 +1001,9 @@ def list_campaigns(request: Request):
         from .campaigns import get_campaign_manager
 
         manager = get_campaign_manager()
-        limit = int(request.get_param('limit', 50))
-        campaigns = manager.list(limit=limit)
+        limit = max(1, min(500, int(request.get_param('limit', 50))))
+        offset = max(0, int(request.get_param('offset', 0)))
+        campaigns = manager.list(limit=limit, offset=offset)
 
         return success_response({
             'campaigns': [c.to_dict() for c in campaigns],
@@ -872,14 +1164,171 @@ def handle_webhook(request: Request):
         signature = request.get_header('producer-signature') or request.get_header(
             'X-Webhook-Signature', ''
         )
+        payload = request.json
+        if payload is None and request.raw_body:
+            decoded = request.raw_body.decode('utf-8')
+            if decoded.startswith('data='):
+                decoded = unquote_plus(decoded.split('=', 1)[1])
+            payload = json.loads(decoded)
 
-        result = handler.handle(request.json or {}, signature, raw_body=request.raw_body)
+        result = handler.handle(payload or {}, signature, raw_body=request.raw_body)
 
         return json_response(result, 200 if result['success'] else 400)
 
     except Exception:
         logger.exception("Webhook route failed")
         return error_response('Webhook could not be processed', 400, 'WEBHOOK_ERROR')
+
+
+@router.get('/api/webhooks/outbox')
+def webhook_outbox_stats(request: Request):
+    """Get durable webhook callback outbox statistics."""
+    try:
+        from .webhooks import get_webhook_handler
+        return success_response(get_webhook_handler().get_outbox_stats())
+    except Exception:
+        logger.exception("Webhook outbox stats failed")
+        return error_response('Webhook outbox stats unavailable', 500, 'WEBHOOK_ERROR')
+
+
+# Immutable Template Artifact v1 Registry
+@router.get('/api/artifacts')
+def list_artifacts(request: Request):
+    """List published immutable Template Artifact v1 revisions."""
+    try:
+        from .database import get_artifact_repository
+
+        limit = max(1, min(500, int(request.get_param('limit', 50))))
+        items = get_artifact_repository().list_artifacts(limit=limit)
+        return success_response({'artifacts': items, 'total': len(items)})
+    except (TypeError, ValueError):
+        return error_response('Invalid artifact list parameters', 400, 'INVALID_PARAMETERS')
+    except Exception:
+        logger.exception("Artifact listing failed")
+        return error_response('Artifacts unavailable', 500, 'ARTIFACT_ERROR')
+
+
+@router.post('/api/artifacts')
+def publish_artifact(request: Request):
+    """Build or validate and publish an immutable Template Artifact v1 revision."""
+    data = request.json
+    if not data or not isinstance(data, dict):
+        return error_response('Request body required', 400, 'INVALID_ARTIFACT')
+    try:
+        from .database import get_artifact_repository
+
+        if data.get('content_sha256'):
+            artifact = TemplateArtifact.model_validate(data)
+        else:
+            artifact = TemplateArtifact.build(
+                artifact_id=data['artifact_id'],
+                revision=int(data['revision']),
+                source_format=data['source_format'],
+                renderer=data['renderer'],
+                subject_template=data['subject_template'],
+                html=data['html'],
+                text=data['text'],
+                preview_text_template=data.get('preview_text_template', ''),
+                variables=data.get('variables', ()),
+                legal_footer_required=bool(data.get('legal_footer_required', False)),
+                unsubscribe_required=bool(data.get('unsubscribe_required', False)),
+                metadata=data.get('metadata'),
+                source_revision=data.get('source_revision'),
+            )
+        published = get_artifact_repository().publish(artifact)
+        return success_response(published.to_dict(), 'Template artifact published')
+    except TemplateArtifactError as exc:
+        return error_response(str(exc), 409, 'ARTIFACT_CONFLICT')
+    except (KeyError, TypeError, ValueError) as exc:
+        return error_response(str(exc), 400, 'INVALID_ARTIFACT')
+    except Exception:
+        logger.exception("Artifact publish failed")
+        return error_response('Artifact could not be published', 500, 'ARTIFACT_ERROR')
+
+
+@router.get('/api/artifacts/:artifact_id')
+def get_artifact(request: Request, artifact_id: str):
+    """Retrieve the latest or a specific immutable Template Artifact v1 revision."""
+    try:
+        from .database import get_artifact_repository
+
+        rev_param = request.get_param('revision')
+        revision = int(rev_param) if rev_param is not None else None
+        artifact = get_artifact_repository().get(artifact_id, revision=revision)
+        if not artifact:
+            return error_response('Artifact not found', 404, 'NOT_FOUND')
+        return success_response(artifact.to_dict())
+    except (TypeError, ValueError):
+        return error_response('Invalid revision parameter', 400, 'INVALID_PARAMETERS')
+    except Exception:
+        logger.exception("Artifact lookup failed")
+        return error_response('Artifact unavailable', 500, 'ARTIFACT_ERROR')
+
+
+# RFC 8058 One-Click Unsubscribe (Public, HMAC-signed token)
+@router.post('/api/unsubscribe/:token')
+def handle_rfc8058_unsubscribe(request: Request, token: str):
+    """Process an RFC 8058 one-click unsubscribe POST request."""
+    try:
+        from .unsubscribe import verify_unsubscribe_token
+        from .database import get_database
+
+        raw_text = request.raw_body.decode('utf-8', errors='replace') if request.raw_body else ''
+        parsed_form = parse_qs(raw_text)
+        one_click_values = parsed_form.get('List-Unsubscribe', [])
+        if 'One-Click' not in one_click_values:
+            return error_response(
+                'RFC 8058 requires form body List-Unsubscribe=One-Click',
+                400,
+                'INVALID_UNSUBSCRIBE_REQUEST',
+            )
+
+        claims = verify_unsubscribe_token(unquote(token))
+        if not claims:
+            return error_response('Invalid or expired unsubscribe token', 400, 'INVALID_UNSUBSCRIBE_TOKEN')
+
+        email = claims['email']
+        campaign_id = claims.get('campaign_id')
+        db = get_database()
+        with db.connection() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO email_suppressions (email, reason, source, created_at)
+                VALUES (?, 'unsubscribed', 'rfc8058', ?)
+                """,
+                (email, utc_iso()),
+            )
+            conn.commit()
+
+        try:
+            from .analytics import get_analytics
+            get_analytics().track_unsubscribed(None, email, campaign_id)
+        except Exception:
+            pass
+
+        if campaign_id:
+            try:
+                from .campaigns import get_campaign_manager
+                get_campaign_manager().update_recipient_status(campaign_id, email, 'unsubscribed')
+            except Exception:
+                pass
+
+        try:
+            from .audit import AuditAction, get_audit_logger_for_db
+            get_audit_logger_for_db(db.db_path).log(
+                AuditAction.API_REQUEST,
+                'unsubscribe',
+                f"RFC 8058 one-click unsubscribe processed for {email}",
+                {'email': email, 'campaign_id': campaign_id},
+                request_id=request.request_id,
+            )
+        except Exception:
+            pass
+
+        return success_response({'email': email, 'unsubscribed': True}, 'Unsubscribed successfully')
+    except Exception:
+        logger.exception("Unsubscribe handling failed")
+        return error_response('Unsubscribe could not be processed', 500, 'UNSUBSCRIBE_ERROR')
 
 
 # Metrics (Prometheus format)
@@ -955,11 +1404,21 @@ class BOBAPIServer:
 """)
 
         if blocking:
+            previous_sigterm = None
+            if threading.current_thread() is threading.main_thread():
+                def _handle_sigterm(signum, frame):
+                    logger.info("Signal %s received, shutting down API server...", signum)
+                    threading.Thread(target=self.stop, daemon=True).start()
+
+                previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
             try:
                 self._server.serve_forever()
             except KeyboardInterrupt:
                 logger.info("Shutting down API server...")
                 self._server.shutdown()
+            finally:
+                if previous_sigterm is not None:
+                    signal.signal(signal.SIGTERM, previous_sigterm)
         else:
             self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
             self._thread.start()
@@ -968,6 +1427,8 @@ class BOBAPIServer:
         """Stop the API server"""
         if self._server:
             self._server.shutdown()
+            self._server.server_close()
+            self._server = None
             logger.info("API server stopped")
 
 

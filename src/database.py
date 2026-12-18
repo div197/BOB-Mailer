@@ -19,7 +19,9 @@ from pathlib import Path
 import logging
 
 from .config import settings
+from .exceptions import IdempotencyConflictError
 from .template_artifacts import (
+    TemplateArtifact,
     TemplateArtifactError,
     validate_template_artifact_reference,
 )
@@ -289,7 +291,54 @@ class Database:
         source TEXT NOT NULL,
         created_at TEXT NOT NULL
     );
+
+    -- Caller Idempotency-Key deduplication ledger (v3.1)
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+        key TEXT PRIMARY KEY,
+        request_sha256 TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_idempotency_expires ON idempotency_keys(expires_at);
+
+    -- Durable webhook callback outbox with retry and dead-letter states (v3.1)
+    CREATE TABLE IF NOT EXISTS webhook_outbox (
+        event_id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL,
+        recipient TEXT,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER DEFAULT 0,
+        max_attempts INTEGER DEFAULT 5,
+        next_attempt_at TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_webhook_outbox_due ON webhook_outbox(status, next_attempt_at);
+
+    -- Immutable compiled Template Artifact v1 registry (v3.2)
+    CREATE TABLE IF NOT EXISTS template_artifacts (
+        artifact_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        schema_version TEXT NOT NULL,
+        source_format TEXT NOT NULL,
+        renderer TEXT NOT NULL,
+        artifact_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'published',
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (artifact_id, revision)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_artifacts_sha256 ON template_artifacts(content_sha256);
     """
+
+    CURRENT_SCHEMA_VERSION = 4
 
     def __init__(self, db_path: str = None):
         """
@@ -306,10 +355,19 @@ class Database:
         logger.info(f"BOB Database initialized: {self.db_path}")
 
     def _init_db(self):
-        """Initialize database schema"""
+        """Initialize database schema and apply ordered forward migrations."""
         with self.connection() as conn:
             conn.executescript(self.SCHEMA)
             self._ensure_columns(conn)
+            self._apply_migrations(conn)
+            conn.commit()
+
+    def _apply_migrations(self, conn: sqlite3.Connection) -> None:
+        """Apply ordered, idempotent SQLite migrations tracked via PRAGMA user_version."""
+        current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+        # v1 -> v2: Ensure immutable job-level artifact trigger and lease index
+        if current < 2:
             conn.execute(
                 """
                 CREATE TRIGGER IF NOT EXISTS prevent_template_artifact_rewrite
@@ -327,7 +385,41 @@ class Database:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_lease ON email_jobs(lease_until)")
-            conn.commit()
+            conn.execute("PRAGMA user_version = 2")
+            current = 2
+
+        # v2 -> v3: Ensure idempotency_keys and webhook_outbox indexes exist
+        if current < 3:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_idempotency_expires ON idempotency_keys(expires_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_webhook_outbox_due ON webhook_outbox(status, next_attempt_at)"
+            )
+            conn.execute("PRAGMA user_version = 3")
+            current = 3
+
+        # v3 -> v4: Protect published template_artifacts rows against mutation
+        if current < 4:
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS prevent_published_artifact_mutation
+                BEFORE UPDATE OF content_sha256, artifact_json, schema_version
+                ON template_artifacts
+                WHEN OLD.content_sha256 IS NOT NEW.content_sha256
+                  OR OLD.artifact_json IS NOT NEW.artifact_json
+                  OR OLD.schema_version IS NOT NEW.schema_version
+                BEGIN
+                    SELECT RAISE(ABORT, 'published template artifact content is immutable');
+                END
+                """
+            )
+            conn.execute("PRAGMA user_version = 4")
+
+    def schema_version(self) -> int:
+        """Return the current SQLite PRAGMA user_version."""
+        with self.connection() as conn:
+            return int(conn.execute("PRAGMA user_version").fetchone()[0])
 
     @staticmethod
     def _ensure_columns(conn: sqlite3.Connection):
@@ -369,6 +461,24 @@ class Database:
         except Exception:
             self._local.connection.rollback()
             raise
+
+    def backup(self, destination: str) -> dict[str, Any]:
+        """Create a consistent hot SQLite backup using the Online Backup API."""
+        dest_path = Path(destination).expanduser().resolve()
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connection() as source_conn:
+            dest_conn = sqlite3.connect(str(dest_path))
+            try:
+                source_conn.backup(dest_conn)
+            finally:
+                dest_conn.close()
+        size_bytes = dest_path.stat().st_size if dest_path.exists() else 0
+        return {
+            "source": self.db_path,
+            "destination": str(dest_path),
+            "size_bytes": size_bytes,
+            "backed_up_at": utc_iso(),
+        }
 
     def close(self):
         """Close database connection"""
@@ -416,6 +526,78 @@ class JobRepository:
 
         logger.debug(f"Created job {job.id[:8]}")
         return job
+
+    def create_idempotent(
+        self,
+        job: EmailJob,
+        idempotency_key: str,
+        request_sha256: str,
+        ttl_seconds: int = 86400,
+    ) -> tuple[EmailJob, bool]:
+        """Atomically create a job or return the existing job for the same key.
+
+        Returns ``(job, replayed)``. Raises ``IdempotencyConflictError`` if the
+        same key was previously used with a different request fingerprint.
+        """
+        now = utc_now()
+        now_iso = utc_iso(now)
+        expires_iso = utc_iso(now + timedelta(seconds=max(60, ttl_seconds)))
+        data = job.to_dict()
+
+        with self.db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "DELETE FROM idempotency_keys WHERE key = ? AND expires_at < ?",
+                (idempotency_key, now_iso),
+            )
+            existing = conn.execute(
+                "SELECT request_sha256, job_id FROM idempotency_keys WHERE key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if existing is not None:
+                if existing["request_sha256"] != request_sha256:
+                    conn.rollback()
+                    raise IdempotencyConflictError(idempotency_key)
+                row = conn.execute(
+                    "SELECT * FROM email_jobs WHERE id = ?",
+                    (existing["job_id"],),
+                ).fetchone()
+                conn.commit()
+                if row is not None:
+                    job_data = dict(row)
+                    job_data["to"] = job_data.pop("to_recipients")
+                    return EmailJob.from_dict(job_data), True
+                # Original job was cleaned up; re-bind cleanly below.
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM idempotency_keys WHERE key = ?", (idempotency_key,))
+
+            conn.execute("""
+                INSERT INTO email_jobs (
+                    id, to_recipients, cc, bcc, subject, html, text,
+                    from_email, from_name, reply_to, template, template_data,
+                    template_artifact_id, template_artifact_revision, template_artifact_sha256,
+                    attachments, track_clicks, track_opens, client_reference,
+                    priority, status, retries, max_retries, created_at,
+                    scheduled_at, started_at, submitted_at, completed_at, result, error,
+                    request_id, tags, metadata, batch_id,
+                    worker_id, lease_until
+                ) VALUES (
+                    :id, :to, :cc, :bcc, :subject, :html, :text,
+                    :from_email, :from_name, :reply_to, :template, :template_data,
+                    :template_artifact_id, :template_artifact_revision, :template_artifact_sha256,
+                    :attachments, :track_clicks, :track_opens, :client_reference,
+                    :priority, :status, :retries, :max_retries, :created_at,
+                    :scheduled_at, :started_at, :submitted_at, :completed_at, :result, :error,
+                    :request_id, :tags, :metadata, :batch_id,
+                    :worker_id, :lease_until
+                )
+            """, data)
+            conn.execute("""
+                INSERT INTO idempotency_keys (key, request_sha256, job_id, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?)
+            """, (idempotency_key, request_sha256, job.id, now_iso, expires_iso))
+            conn.commit()
+            return job, False
 
     def get(self, job_id: str) -> EmailJob | None:
         """Get job by ID"""
@@ -556,10 +738,28 @@ class JobRepository:
             conn.commit()
             return EmailJob.from_dict(data)
 
-    def recover_stale_jobs(self, stale_before: datetime) -> int:
-        """Return expired processing jobs to the pending state."""
+    def recover_stale_jobs(
+        self,
+        stale_before: datetime | None = None,
+        lease_cutoff: datetime | None = None,
+    ) -> int:
+        """Return expired processing jobs to the pending state.
 
-        cutoff = utc_iso(stale_before)
+        Leased jobs expire when ``lease_until < lease_cutoff`` (defaults to
+        ``stale_before`` if explicitly passed for backward compatibility, or
+        ``utc_now()`` when called without arguments). Legacy jobs without a
+        lease expire when ``started_at < stale_before``.
+        """
+
+        now = utc_now()
+        started_dt = stale_before if stale_before is not None else now - timedelta(
+            seconds=settings.worker_lease_seconds
+        )
+        lease_dt = lease_cutoff if lease_cutoff is not None else (
+            stale_before if stale_before is not None else now
+        )
+        started_cut = utc_iso(started_dt)
+        lease_cut = utc_iso(lease_dt)
         with self.db.connection() as conn:
             cursor = conn.execute("""
                 UPDATE email_jobs
@@ -570,7 +770,7 @@ class JobRepository:
                     (lease_until IS NOT NULL AND lease_until < ?)
                     OR (lease_until IS NULL AND started_at < ?)
                 )
-            """, (cutoff, cutoff))
+            """, (lease_cut, started_cut))
             conn.commit()
             return cursor.rowcount
 
@@ -618,6 +818,22 @@ class JobRepository:
                 data['to'] = data.pop('to_recipients')
                 return EmailJob.from_dict(data)
             return None
+
+    def get_all(self, limit: int = 100, offset: int = 0) -> list[EmailJob]:
+        """Get jobs across all statuses ordered by creation time descending."""
+        with self.db.connection() as conn:
+            rows = conn.execute("""
+                SELECT * FROM email_jobs
+                ORDER BY created_at DESC
+                LIMIT ? OFFSET ?
+            """, (limit, offset)).fetchall()
+
+            jobs = []
+            for row in rows:
+                data = dict(row)
+                data['to'] = data.pop('to_recipients')
+                jobs.append(EmailJob.from_dict(data))
+            return jobs
 
     def get_by_status(
         self,
@@ -681,12 +897,13 @@ class JobRepository:
                 WHERE DATE(created_at) = ?
             """, (today,)).fetchone()
 
-            # Recent performance
+            # Recent performance (use ISO UTC cutoff to match stored UTC format)
+            one_hour_ago = utc_iso(utc_now() - timedelta(hours=1))
             recent_completed = conn.execute("""
                 SELECT COUNT(*) as count FROM email_jobs
                 WHERE status IN ('submitted', 'completed')
-                AND completed_at >= datetime('now', '-1 hour')
-            """).fetchone()
+                AND completed_at >= ?
+            """, (one_hour_ago,)).fetchone()
 
             return {
                 "by_status": status_counts,
@@ -696,15 +913,36 @@ class JobRepository:
             }
 
     def cleanup_old_jobs(self, days: int = 30) -> int:
-        """Delete completed/failed jobs older than N days"""
+        """Delete completed/failed/cancelled jobs older than N days.
+
+        Removes child email_events first so PRAGMA foreign_keys = ON never
+        raises IntegrityError, and prunes expired rate-limit buckets.
+        """
         cutoff = utc_iso(utc_now() - timedelta(days=days))
+        rate_limit_cutoff = utc_iso(utc_now() - timedelta(days=2))
 
         with self.db.connection() as conn:
+            conn.execute("""
+                DELETE FROM email_events
+                WHERE job_id IN (
+                    SELECT id FROM email_jobs
+                    WHERE status IN ('submitted', 'completed', 'failed', 'cancelled')
+                    AND created_at < ?
+                )
+            """, (cutoff,))
             cursor = conn.execute("""
                 DELETE FROM email_jobs
                 WHERE status IN ('submitted', 'completed', 'failed', 'cancelled')
                 AND created_at < ?
             """, (cutoff,))
+            conn.execute(
+                "DELETE FROM rate_limits WHERE window_start < ?",
+                (rate_limit_cutoff,),
+            )
+            conn.execute(
+                "DELETE FROM idempotency_keys WHERE expires_at < ?",
+                (utc_iso(),),
+            )
             conn.commit()
             return cursor.rowcount
 
@@ -738,6 +976,100 @@ class EventRepository:
             """, (job_id,)).fetchall()
 
             return [EmailEvent.from_dict(dict(row)) for row in rows]
+
+
+class TemplateArtifactRepository:
+    """Immutable persistence registry for compiled Template Artifact v1 revisions."""
+
+    def __init__(self, db: Database):
+        self.db = db
+
+    def publish(self, artifact: TemplateArtifact) -> TemplateArtifact:
+        """Persist an immutable artifact revision.
+
+        Publishing the exact same `(artifact_id, revision, content_sha256)` is
+        idempotent; publishing different content under an existing revision
+        raises ``TemplateArtifactError``.
+        """
+        serialized = artifact.to_json()
+        with self.db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                """
+                SELECT content_sha256, artifact_json
+                FROM template_artifacts
+                WHERE artifact_id = ? AND revision = ?
+                """,
+                (artifact.artifact_id, artifact.revision),
+            ).fetchone()
+            if existing is not None:
+                if existing["content_sha256"] != artifact.content_sha256:
+                    conn.rollback()
+                    raise TemplateArtifactError(
+                        f"artifact '{artifact.artifact_id}' revision {artifact.revision} "
+                        "is already published with different content"
+                    )
+                conn.commit()
+                return TemplateArtifact.from_json(existing["artifact_json"])
+
+            conn.execute(
+                """
+                INSERT INTO template_artifacts (
+                    artifact_id, revision, content_sha256, schema_version,
+                    source_format, renderer, artifact_json, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'published', ?)
+                """,
+                (
+                    artifact.artifact_id,
+                    artifact.revision,
+                    artifact.content_sha256,
+                    artifact.schema_version,
+                    artifact.source_format,
+                    artifact.renderer,
+                    serialized,
+                    utc_iso(artifact.created_at),
+                ),
+            )
+            conn.commit()
+            return artifact
+
+    def get(self, artifact_id: str, revision: int | None = None) -> TemplateArtifact | None:
+        """Retrieve a specific revision or the latest published revision."""
+        with self.db.connection() as conn:
+            if revision is not None:
+                row = conn.execute(
+                    """
+                    SELECT artifact_json FROM template_artifacts
+                    WHERE artifact_id = ? AND revision = ?
+                    """,
+                    (artifact_id, revision),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT artifact_json FROM template_artifacts
+                    WHERE artifact_id = ?
+                    ORDER BY revision DESC
+                    LIMIT 1
+                    """,
+                    (artifact_id,),
+                ).fetchone()
+            return TemplateArtifact.from_json(row["artifact_json"]) if row else None
+
+    def list_artifacts(self, limit: int = 100) -> list[dict[str, Any]]:
+        """List published artifact revisions ordered newest first."""
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT artifact_id, revision, content_sha256, schema_version,
+                       source_format, renderer, status, created_at
+                FROM template_artifacts
+                ORDER BY artifact_id ASC, revision DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
 
 class RateLimiter:
@@ -876,7 +1208,7 @@ class RateLimiter:
                     if window_start is None or (now - window_start).total_seconds() >= seconds:
                         conn.execute(
                             "UPDATE rate_limits SET count = 1, window_start = ? WHERE window_key = ?",
-                            (now.isoformat(), window_key),
+                            (utc_iso(now), window_key),
                         )
                     else:
                         conn.execute(
@@ -886,7 +1218,7 @@ class RateLimiter:
                 else:
                     conn.execute(
                         "INSERT INTO rate_limits (window_key, count, window_start) VALUES (?, 1, ?)",
-                        (window_key, utc_iso()),
+                        (window_key, utc_iso(now)),
                     )
             conn.commit()
             return True
@@ -932,6 +1264,11 @@ def get_job_repository() -> JobRepository:
 def get_event_repository() -> EventRepository:
     """Get event repository"""
     return EventRepository(get_database())
+
+
+def get_artifact_repository() -> TemplateArtifactRepository:
+    """Get immutable template artifact repository"""
+    return TemplateArtifactRepository(get_database())
 
 
 def get_rate_limiter() -> RateLimiter:

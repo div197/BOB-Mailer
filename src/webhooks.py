@@ -5,6 +5,7 @@ Break Ordinary Boundaries
 Handles delivery event webhooks from ZeptoMail
 """
 
+from datetime import timedelta
 import json
 import hmac
 import hashlib
@@ -20,8 +21,8 @@ import queue
 from urllib.parse import unquote, unquote_plus
 
 from .config import settings
-from .database import Database
-from .time_utils import utc_iso
+from .database import Database, EmailEvent, EventRepository, get_database
+from .time_utils import utc_iso, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -144,7 +145,7 @@ class WebhookHandler:
             secret_key: Webhook signature secret (for verification)
         """
         self.secret_key = secret_key or settings.webhook_secret
-        self.db = db or Database()
+        self.db = db or get_database()
         self._callbacks: dict[WebhookEventType, list[Callable]] = {}
         self._event_queue: queue.Queue = queue.Queue(maxsize=10000)
         self._processing_thread: threading.Thread | None = None
@@ -159,62 +160,90 @@ class WebhookHandler:
         logger.info("BOB Webhook Handler initialized")
 
     def _register_default_callbacks(self):
-        """Register default event callbacks"""
+        """Register default event callbacks.
+
+        Callback exceptions propagate to ``_dispatch_outbox_event`` so the
+        durable ``webhook_outbox`` can retry transient failures and move
+        persistently failing callbacks to ``dead_letter``.
+        """
         # Analytics integration
         def update_analytics(event: WebhookEvent):
-            try:
-                from .analytics import get_analytics
-                analytics = get_analytics()
+            from .analytics import get_analytics
+            analytics = get_analytics()
 
-                if event.type == WebhookEventType.SENT:
-                    analytics.track_sent(event.job_id, event.recipient, event.campaign_id)
-                elif event.type == WebhookEventType.DELIVERED:
-                    analytics.track_delivered(event.job_id, event.recipient, event.campaign_id)
-                elif event.type == WebhookEventType.OPENED:
-                    analytics.track_opened(event.job_id, event.recipient, event.campaign_id, {
-                        "user_agent": event.user_agent,
-                        "ip": event.ip_address
-                    })
-                elif event.type == WebhookEventType.CLICKED:
-                    analytics.track_clicked(event.job_id, event.recipient, event.campaign_id, event.url)
-                elif event.type in [WebhookEventType.BOUNCED, WebhookEventType.SOFT_BOUNCED]:
-                    analytics.track_bounced(event.job_id, event.recipient, event.campaign_id, event.bounce_type)
-                elif event.type == WebhookEventType.DROPPED:
-                    analytics.track_failed(event.job_id, event.recipient, event.campaign_id, "dropped")
+            if event.type == WebhookEventType.SENT:
+                analytics.track_sent(event.job_id, event.recipient, event.campaign_id)
+            elif event.type == WebhookEventType.DELIVERED:
+                analytics.track_delivered(event.job_id, event.recipient, event.campaign_id)
+            elif event.type == WebhookEventType.OPENED:
+                analytics.track_opened(event.job_id, event.recipient, event.campaign_id, {
+                    "user_agent": event.user_agent,
+                    "ip": event.ip_address
+                })
+            elif event.type == WebhookEventType.CLICKED:
+                analytics.track_clicked(event.job_id, event.recipient, event.campaign_id, event.url)
+            elif event.type in [WebhookEventType.BOUNCED, WebhookEventType.SOFT_BOUNCED]:
+                analytics.track_bounced(event.job_id, event.recipient, event.campaign_id, event.bounce_type)
+            elif event.type == WebhookEventType.COMPLAINED:
+                analytics.track_complained(event.job_id, event.recipient, event.campaign_id, event.complaint_type)
+            elif event.type == WebhookEventType.UNSUBSCRIBED:
+                analytics.track_unsubscribed(event.job_id, event.recipient, event.campaign_id)
+            elif event.type == WebhookEventType.DROPPED:
+                analytics.track_failed(event.job_id, event.recipient, event.campaign_id, "dropped")
 
-            except Exception as e:
-                logger.error(f"Analytics callback error: {e}")
-
-        # Register for all event types
         for event_type in WebhookEventType:
             self.register_callback(event_type, update_analytics)
+
+        # Per-job timeline recording (email_events) when event references a local job
+        def record_job_timeline(event: WebhookEvent):
+            if not event.job_id:
+                return
+            with self.db.connection() as conn:
+                exists = conn.execute(
+                    "SELECT 1 FROM email_jobs WHERE id = ?",
+                    (event.job_id,),
+                ).fetchone()
+            if not exists:
+                return
+            EventRepository(self.db).create(
+                EmailEvent(
+                    job_id=event.job_id,
+                    event_type=event.type.value,
+                    timestamp=event.timestamp,
+                    recipient=event.recipient,
+                    metadata={
+                        "webhook_event_id": event.id,
+                        "bounce_type": event.bounce_type,
+                        "url": event.url,
+                    },
+                )
+            )
+
+        for event_type in WebhookEventType:
+            self.register_callback(event_type, record_job_timeline)
 
         # Campaign integration
         def update_campaign(event: WebhookEvent):
             if not event.campaign_id:
                 return
 
-            try:
-                from .campaigns import get_campaign_manager
-                manager = get_campaign_manager()
+            from .campaigns import get_campaign_manager
+            manager = get_campaign_manager()
 
-                status_map = {
-                    WebhookEventType.SENT: "sent",
-                    WebhookEventType.DELIVERED: "delivered",
-                    WebhookEventType.OPENED: "opened",
-                    WebhookEventType.CLICKED: "clicked",
-                    WebhookEventType.BOUNCED: "bounced",
-                    WebhookEventType.SOFT_BOUNCED: "soft_bounced",
-                    WebhookEventType.COMPLAINED: "complained",
-                    WebhookEventType.UNSUBSCRIBED: "unsubscribed"
-                }
+            status_map = {
+                WebhookEventType.SENT: "sent",
+                WebhookEventType.DELIVERED: "delivered",
+                WebhookEventType.OPENED: "opened",
+                WebhookEventType.CLICKED: "clicked",
+                WebhookEventType.BOUNCED: "bounced",
+                WebhookEventType.SOFT_BOUNCED: "soft_bounced",
+                WebhookEventType.COMPLAINED: "complained",
+                WebhookEventType.UNSUBSCRIBED: "unsubscribed"
+            }
 
-                status = status_map.get(event.type)
-                if status:
-                    manager.update_recipient_status(event.campaign_id, event.recipient, status)
-
-            except Exception as e:
-                logger.error(f"Campaign callback error: {e}")
+            status = status_map.get(event.type)
+            if status:
+                manager.update_recipient_status(event.campaign_id, event.recipient, status)
 
         for event_type in WebhookEventType:
             self.register_callback(event_type, update_campaign)
@@ -271,7 +300,12 @@ class WebhookHandler:
                 received = base64.b64decode(fields.get("s", ""), validate=True)
                 return hmac.compare_digest(expected, received)
 
-            # Compatibility for clients that used the pre-v3 raw-body HMAC.
+            # Compatibility for pre-v3 raw-body HMAC signatures is opt-in because
+            # raw-body signatures carry no timestamp freshness bound.
+            if not settings.webhook_allow_legacy_signature:
+                logger.warning("Rejected non-producer webhook signature (legacy fallback disabled)")
+                return False
+
             candidate = unquote(signature)
             expected_hex = hmac.new(
                 self.secret_key.encode("utf-8"), payload, hashlib.sha256
@@ -386,7 +420,10 @@ class WebhookHandler:
                 parts = str(client_ref).split(":")
                 if parts[0] == "campaign" and len(parts) >= 2:
                     campaign_id = campaign_id or parts[1]
-                    job_id = job_id or (parts[2] if len(parts) >= 3 and parts[2] else None)
+                    # Campaign references use campaign:{campaign_id}:{email}; do
+                    # not store the recipient address as a job_id.
+                    if not job_id and len(parts) >= 3 and parts[2] and "@" not in parts[2]:
+                        job_id = parts[2]
                 elif parts[0] == "job" and len(parts) >= 2:
                     job_id = job_id or parts[1]
                 elif len(parts) >= 2:
@@ -515,21 +552,131 @@ class WebhookHandler:
     # =========================================================================
 
     def _claim_event(self, event: WebhookEvent) -> bool:
-        """Claim an event exactly once across handler instances/processes."""
+        """Atomically claim an event receipt and persist a durable outbox record."""
+        now = utc_iso()
+        payload_json = json.dumps(event.raw_payload or event.to_dict(), default=str)
         with self.db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.execute("""
                 INSERT OR IGNORE INTO webhook_receipts
                     (event_id, received_at, event_type, recipient)
                 VALUES (?, ?, ?, ?)
-            """, (event.id, utc_iso(), event.type.value, event.recipient))
+            """, (event.id, now, event.type.value, event.recipient))
+            if cursor.rowcount != 1:
+                conn.commit()
+                return False
+            conn.execute("""
+                INSERT OR IGNORE INTO webhook_outbox (
+                    event_id, event_type, recipient, payload_json,
+                    status, attempts, max_attempts, next_attempt_at,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'pending', 0, 5, ?, ?, ?)
+            """, (event.id, event.type.value, event.recipient, payload_json, now, now, now))
             conn.commit()
-            return cursor.rowcount == 1
+            return True
 
     def _release_event(self, event_id: str) -> None:
-        """Release a receipt when asynchronous admission fails."""
+        """Release a receipt and outbox row when asynchronous admission fails."""
         with self.db.connection() as conn:
+            conn.execute("DELETE FROM webhook_outbox WHERE event_id = ?", (event_id,))
             conn.execute("DELETE FROM webhook_receipts WHERE event_id = ?", (event_id,))
             conn.commit()
+
+    def _mark_outbox_succeeded(self, event_id: str) -> None:
+        now = utc_iso()
+        with self.db.connection() as conn:
+            conn.execute("""
+                UPDATE webhook_outbox
+                SET status = 'succeeded', attempts = attempts + 1,
+                    last_error = NULL, updated_at = ?, completed_at = ?
+                WHERE event_id = ?
+            """, (now, now, event_id))
+            conn.commit()
+
+    def _mark_outbox_failed(self, event_id: str, error_msg: str) -> str:
+        now_dt = utc_now()
+        now = utc_iso(now_dt)
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT attempts, max_attempts FROM webhook_outbox WHERE event_id = ?",
+                (event_id,),
+            ).fetchone()
+            attempts = (int(row["attempts"]) if row else 0) + 1
+            max_attempts = int(row["max_attempts"]) if row else 5
+            if attempts >= max_attempts:
+                status = "dead_letter"
+                next_at = None
+            else:
+                status = "pending"
+                backoff_seconds = min(300, 5 * (2 ** (attempts - 1)))
+                next_at = utc_iso(now_dt + timedelta(seconds=backoff_seconds))
+            conn.execute("""
+                UPDATE webhook_outbox
+                SET status = ?, attempts = ?, next_attempt_at = ?,
+                    last_error = ?, updated_at = ?
+                WHERE event_id = ?
+            """, (status, attempts, next_at, error_msg[:1000], now, event_id))
+            conn.commit()
+            return status
+
+    def process_outbox(self, limit: int = 50) -> dict[str, int]:
+        """Drain due pending webhook outbox rows with durable retry/DLQ transitions."""
+        now = utc_iso()
+        with self.db.connection() as conn:
+            rows = conn.execute("""
+                SELECT event_id, payload_json
+                FROM webhook_outbox
+                WHERE status = 'pending'
+                AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                ORDER BY created_at ASC
+                LIMIT ?
+            """, (now, limit)).fetchall()
+
+        summary = {"processed": 0, "succeeded": 0, "retried": 0, "dead_letter": 0}
+        for row in rows:
+            summary["processed"] += 1
+            try:
+                payload = json.loads(row["payload_json"])
+            except json.JSONDecodeError as exc:
+                state = self._mark_outbox_failed(row["event_id"], f"corrupt payload: {exc}")
+                summary["dead_letter" if state == "dead_letter" else "retried"] += 1
+                continue
+
+            event = self.parse_event(payload)
+            if event is None:
+                state = self._mark_outbox_failed(row["event_id"], "unparseable outbox payload")
+                summary["dead_letter" if state == "dead_letter" else "retried"] += 1
+                continue
+            event.id = row["event_id"]
+
+            ok = self._process_event(event)
+            if ok:
+                summary["succeeded"] += 1
+            else:
+                with self.db.connection() as conn:
+                    st = conn.execute(
+                        "SELECT status FROM webhook_outbox WHERE event_id = ?",
+                        (row["event_id"],),
+                    ).fetchone()
+                if st and st["status"] == "dead_letter":
+                    summary["dead_letter"] += 1
+                else:
+                    summary["retried"] += 1
+        return summary
+
+    def get_outbox_stats(self) -> dict[str, int]:
+        """Return counts of durable webhook outbox rows by status."""
+        with self.db.connection() as conn:
+            rows = conn.execute("""
+                SELECT status, COUNT(*) AS count
+                FROM webhook_outbox
+                GROUP BY status
+            """).fetchall()
+        counts = {"pending": 0, "succeeded": 0, "dead_letter": 0}
+        for row in rows:
+            counts[row["status"]] = int(row["count"])
+        counts["total"] = sum(v for k, v in counts.items() if k != "total")
+        return counts
 
     def _signature_is_valid(
         self,
@@ -580,34 +727,39 @@ class WebhookHandler:
                 "event_type": event.type.value,
             }
 
-        # Process event
-        self._process_event(event)
+        # Attempt immediate dispatch; durable outbox retains pending/DLQ retry state
+        dispatched = self._process_event(event)
 
         return {
             "success": True,
             "event_id": event.id,
-            "event_type": event.type.value
+            "event_type": event.type.value,
+            "outbox_status": "succeeded" if dispatched else "pending_retry",
         }
 
-    def _process_event(self, event: WebhookEvent):
-        """Process a single event"""
-        try:
-            callbacks = self._callbacks.get(event.type, [])
+    def _process_event(self, event: WebhookEvent) -> bool:
+        """Process a single event and update durable webhook_outbox state."""
+        errors: list[str] = []
+        callbacks = self._callbacks.get(event.type, [])
 
-            for callback in callbacks:
-                try:
-                    callback(event)
-                except Exception as e:
-                    logger.error(f"Callback error for {event.type.value}: {e}")
+        for callback in callbacks:
+            try:
+                callback(event)
+            except Exception as e:
+                errors.append(str(e))
+                logger.error(f"Callback error for {event.type.value}: {e}")
 
-            with self._stats_lock:
-                self._processed_count += 1
-            logger.debug(f"Processed webhook event: {event.type.value} for {event.recipient}")
-
-        except Exception as e:
+        if errors:
             with self._stats_lock:
                 self._error_count += 1
-            logger.error(f"Error processing event: {e}")
+            self._mark_outbox_failed(event.id, "; ".join(errors))
+            return False
+
+        self._mark_outbox_succeeded(event.id)
+        with self._stats_lock:
+            self._processed_count += 1
+        logger.debug(f"Processed webhook event: {event.type.value} for {event.recipient}")
+        return True
 
     def handle_async(
         self,
@@ -682,6 +834,7 @@ class WebhookHandler:
             "error_count": self._error_count,
             "queue_size": self._event_queue.qsize(),
             "is_running": self._running,
+            "outbox": self.get_outbox_stats(),
             "registered_callbacks": {
                 event_type.value: len(callbacks)
                 for event_type, callbacks in self._callbacks.items()

@@ -6,6 +6,7 @@ Beautiful command-line interface with colors and progress
 """
 
 import argparse
+import html as html_utils
 import sys
 import time
 import logging
@@ -187,7 +188,7 @@ def cmd_send(args):
         result = mailer.send(
             to=args.to,
             subject=args.subject,
-            html=args.html or f"<p>{args.text or 'Hello from BOB Mailer!'}</p>",
+            html=args.html or f"<p>{html_utils.escape(args.text or 'Hello from BOB Mailer!')}</p>",
             text=args.text,
             from_email=args.from_email,
             from_name=args.from_name,
@@ -235,7 +236,7 @@ def cmd_enqueue(args):
         job = queue.enqueue(
             to=args.to,
             subject=args.subject,
-            html=args.html or f"<p>{args.text or 'Hello from BOB Mailer!'}</p>",
+            html=args.html or f"<p>{html_utils.escape(args.text or 'Hello from BOB Mailer!')}</p>",
             text=args.text,
             priority=priority
         )
@@ -399,6 +400,12 @@ def cmd_status(args):
         print()
         print(f"  {Colors.RED}Error: {job.error}{Colors.RESET}")
 
+    events = queue.get_job_events(job.id)
+    if events:
+        print(f"\n  {Colors.BOLD}Timeline ({len(events)} events){Colors.RESET}")
+        for ev in events[-10:]:
+            print(f"    {Colors.DIM}{ev.timestamp[:19]}{Colors.RESET}  {Colors.CYAN}{ev.event_type:<12}{Colors.RESET} {ev.recipient or ''}")
+
     print()
     return 0
 
@@ -460,6 +467,138 @@ def cmd_cancel(args):
         return 0
     else:
         error("Could not cancel (not found or already processed)")
+        return 1
+
+
+def cmd_dlq(args):
+    """Inspect or replay permanently failed (dead-letter) jobs"""
+    from .queue import get_queue
+
+    queue = get_queue()
+    if args.action == 'list':
+        header("Dead-Letter Queue (Failed Jobs)")
+        jobs = queue.list_dead_letter(limit=args.limit or 50)
+        if not jobs:
+            info("No failed jobs in dead-letter queue.")
+            return 0
+        print()
+        for job in jobs:
+            to_str = ', '.join(job.to)
+            print(f"  {Colors.BOLD_RED}{job.id[:8]}{Colors.RESET}  {to_str}  |  {job.subject[:40]}")
+            print(f"    retries={job.retries}/{job.max_retries}  error={job.error or 'unknown'}")
+        print()
+        info(f"Total failed jobs: {len(jobs)}")
+        return 0
+    elif args.action == 'replay':
+        if not args.job_id:
+            error("Job ID is required for replay")
+            return 1
+        try:
+            job = queue.replay_dead_letter(args.job_id)
+            if not job:
+                error(f"Job not found: {args.job_id}")
+                return 1
+            success(f"Replayed job {job.id[:8]} back to pending")
+            return 0
+        except Exception as exc:
+            error(f"Could not replay job: {exc}")
+            return 1
+    error(f"Unknown dlq action: {args.action}")
+    return 1
+
+
+def cmd_mcp(args):
+    """Start the zero-dependency JSON-RPC 2.0 MCP stdio server."""
+    from .mcp_server import BOBMCPServer
+
+    return BOBMCPServer().run_stdio()
+
+
+def cmd_artifact(args):
+    """Manage immutable Template Artifact v1 revisions in the local registry."""
+    import json
+    from pathlib import Path
+    from .database import get_artifact_repository
+    from .template_artifacts import TemplateArtifact
+
+    repo = get_artifact_repository()
+    if args.action == 'list':
+        header("Published Template Artifacts")
+        items = repo.list_artifacts(limit=args.limit or 50)
+        if not items:
+            info("No template artifacts published.")
+            return 0
+        print()
+        for item in items:
+            print(
+                f"  {Colors.BOLD}{item['artifact_id']}{Colors.RESET} rev={item['revision']}  "
+                f"sha256={item['content_sha256'][:12]}  ({item['source_format']}/{item['renderer']})"
+            )
+        print()
+        info(f"Total: {len(items)} artifact revisions")
+        return 0
+    elif args.action == 'show':
+        if not args.artifact_id:
+            error("Artifact ID is required for show")
+            return 1
+        artifact = repo.get(args.artifact_id, revision=args.revision)
+        if not artifact:
+            error(f"Artifact not found: {args.artifact_id}")
+            return 1
+        print(json.dumps(artifact.to_dict(), indent=2))
+        return 0
+    elif args.action == 'publish':
+        if not args.file:
+            error("--file path to TemplateArtifact JSON is required for publish")
+            return 1
+        try:
+            raw = Path(args.file).read_text(encoding="utf-8")
+            data = json.loads(raw)
+            artifact = (
+                TemplateArtifact.model_validate(data)
+                if data.get("content_sha256")
+                else TemplateArtifact.build(**data)
+            )
+            published = repo.publish(artifact)
+            success(
+                f"Published {published.artifact_id} rev={published.revision} "
+                f"(sha256={published.content_sha256[:12]})"
+            )
+            return 0
+        except Exception as exc:
+            error(f"Failed to publish artifact: {exc}")
+            return 1
+    error(f"Unknown artifact action: {args.action}")
+    return 1
+
+
+def cmd_backup(args):
+    """Create a consistent hot SQLite backup of the main (and audit) databases"""
+    from .database import get_database
+    from .audit import derive_audit_db_path
+    from pathlib import Path
+
+    header("SQLite Hot Backup")
+    try:
+        db = get_database()
+        result = db.backup(args.output)
+        success(f"Main database backed up to {result['destination']} ({result['size_bytes']} bytes)")
+        audit_src = Path(derive_audit_db_path(db.db_path))
+        if audit_src.exists():
+            from .audit import get_audit_logger_for_db
+            out_path = Path(result['destination'])
+            audit_dest = out_path.with_name(f"{out_path.stem}_audit{out_path.suffix or '.db'}")
+            import sqlite3
+            with get_audit_logger_for_db(db.db_path)._connection() as src_conn:
+                dst_conn = sqlite3.connect(str(audit_dest))
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+            success(f"Audit database backed up to {audit_dest} ({audit_dest.stat().st_size} bytes)")
+        return 0
+    except Exception as exc:
+        error(f"Backup failed: {exc}")
         return 1
 
 
@@ -569,12 +708,50 @@ def cmd_config(args):
     key_value("Debug", str(settings.debug), 1)
     key_value("Log Level", settings.log_level, 1)
 
-    print(f"\n{Colors.BOLD}ZeptoMail{Colors.RESET}")
+    print(f"\n{Colors.BOLD}Provider ({settings.email_provider}){Colors.RESET}")
+    key_value("Provider", settings.email_provider, 1)
     key_value("API URL", settings.zeptomail_api_url, 1)
     key_value("From Email", settings.zeptomail_from_email, 1)
     key_value("From Name", settings.zeptomail_from_name, 1)
-    api_status = f"{Colors.GREEN}Configured{Colors.RESET}" if settings.zeptomail_api_key else f"{Colors.RED}Not Set{Colors.RESET}"
+    api_key_raw = settings.zeptomail_api_key.strip()
+    if not api_key_raw:
+        api_status = f"{Colors.RED}Not Set{Colors.RESET}"
+    elif api_key_raw == "your_zeptomail_api_key_here":
+        api_status = f"{Colors.YELLOW}Placeholder (replace before live send){Colors.RESET}"
+    else:
+        api_status = f"{Colors.GREEN}Configured{Colors.RESET}"
     key_value("API Key", api_status, 1)
+
+    print(f"\n{Colors.BOLD}API & Webhook Security{Colors.RESET}")
+    key_value("Bind Address", f"{settings.api_host}:{settings.api_port}", 1)
+    key_value("API Auth Required", str(settings.api_auth_required), 1)
+    key_value("API Rate Limit/Min", str(settings.api_rate_limit_per_minute), 1)
+    if settings.public_base_url:
+        key_value("Public Base URL", settings.public_base_url, 1)
+    api_tok = settings.api_auth_token.strip()
+    if not api_tok:
+        tok_status = f"{Colors.RED}Not Set{Colors.RESET}"
+    elif api_tok == "replace-with-a-long-random-token":
+        tok_status = f"{Colors.YELLOW}Placeholder (replace before deploy){Colors.RESET}"
+    else:
+        tok_status = f"{Colors.GREEN}Configured ({len(api_tok)} chars){Colors.RESET}"
+    key_value("API Auth Token", tok_status, 1)
+    key_value("Webhooks Enabled", str(settings.enable_webhooks), 1)
+    key_value("Webhook Signature Required", str(settings.webhook_require_signature), 1)
+    wh_sec = settings.webhook_secret.strip()
+    if not wh_sec:
+        wh_status = f"{Colors.RED}Not Set{Colors.RESET}"
+    elif wh_sec == "your_webhook_secret_here":
+        wh_status = f"{Colors.YELLOW}Placeholder (replace before enabling webhooks){Colors.RESET}"
+    else:
+        wh_status = f"{Colors.GREEN}Configured{Colors.RESET}"
+    key_value("Webhook Secret", wh_status, 1)
+
+    print(f"\n{Colors.BOLD}Storage & Worker{Colors.RESET}")
+    key_value("Database URL", settings.database_url, 1)
+    key_value("Worker Poll Interval", f"{settings.worker_poll_interval}s", 1)
+    key_value("Worker Max Jobs/Cycle", str(settings.worker_max_jobs_per_cycle), 1)
+    key_value("Worker Lease", f"{settings.worker_lease_seconds}s", 1)
 
     print(f"\n{Colors.BOLD}Tracking{Colors.RESET}")
     key_value("Click Tracking", str(settings.enable_click_tracking), 1)
@@ -655,6 +832,40 @@ def cmd_version(args):
     print(f"{Colors.DIM}Philosophy: Nishkaam Karma Yoga{Colors.RESET}")
     print()
     return 0
+
+
+def cmd_serve(args):
+    """Start unified BOB Mailer runtime (API + Worker + Scheduler)"""
+    from .supervisor import BOBSupervisor
+
+    setup_logging(args.verbose)
+    print_banner()
+    header("Starting Unified BOB Mailer Runtime")
+
+    info(f"API Bind: {Colors.BOLD}http://{args.host}:{args.port}{Colors.RESET}")
+    info(f"Worker: {Colors.BOLD}{'disabled' if args.no_worker else f'enabled (poll={args.worker_interval}s, max={args.worker_max_jobs})'}{Colors.RESET}")
+    info(f"Scheduler: {Colors.BOLD}{'disabled' if args.no_scheduler else f'enabled (tick={args.scheduler_interval}s)'}{Colors.RESET}")
+    print()
+
+    try:
+        supervisor = BOBSupervisor(
+            host=args.host,
+            port=args.port,
+            enable_worker=not args.no_worker,
+            enable_scheduler=not args.no_scheduler,
+            worker_poll_interval=args.worker_interval,
+            worker_max_jobs_per_cycle=args.worker_max_jobs,
+            scheduler_tick_interval=args.scheduler_interval,
+            allow_insecure_dev=args.allow_insecure_dev,
+        )
+        supervisor.start(blocking=True)
+        return 0
+    except ValueError as exc:
+        error(f"Deployment configuration check failed: {exc}")
+        return 2
+    except Exception as exc:
+        error(f"Runtime failed: {exc}")
+        return 1
 
 
 def cmd_api(args):
@@ -880,21 +1091,25 @@ def cmd_campaign(args):
         if args.recipients:
             recipients = [e.strip() for e in args.recipients.split(',')]
 
-        html_content = args.html or f"<p>{args.text or 'Campaign content here'}</p>"
+        html_content = args.html or f"<p>{html_utils.escape(args.text or 'Campaign content here')}</p>"
 
-        campaign = manager.create(
-            name=args.name,
-            subject=args.subject,
-            html_content=html_content,
-            text_content=args.text,
-            recipients=recipients
-        )
+        try:
+            campaign = manager.create(
+                name=args.name,
+                subject=args.subject,
+                html_content=html_content,
+                text_content=args.text,
+                recipients=recipients
+            )
+        except Exception as e:
+            error(f"Failed to create campaign: {e}")
+            return 1
 
         success("Campaign created!")
         key_value("ID", campaign.id)
         key_value("Name", campaign.name)
         key_value("Status", campaign.status.value)
-        key_value("Recipients", str(len(recipients)))
+        key_value("Recipients", str(len(campaign.recipients)))
         return 0
 
     elif args.action == 'show':
@@ -949,6 +1164,9 @@ def cmd_campaign(args):
 
         try:
             campaign = manager.start(args.campaign_id)
+            if not campaign:
+                error(f"Campaign not found: {args.campaign_id}")
+                return 1
             success("Campaign started!")
             key_value("Status", campaign.status.value)
             key_value("Started At", campaign.started_at)
@@ -964,6 +1182,9 @@ def cmd_campaign(args):
 
         try:
             campaign = manager.pause(args.campaign_id)
+            if not campaign:
+                error(f"Campaign not found: {args.campaign_id}")
+                return 1
             success("Campaign paused")
             return 0
         except Exception as e:
@@ -977,6 +1198,9 @@ def cmd_campaign(args):
 
         try:
             campaign = manager.resume(args.campaign_id)
+            if not campaign:
+                error(f"Campaign not found: {args.campaign_id}")
+                return 1
             success("Campaign resumed")
             return 0
         except Exception as e:
@@ -989,7 +1213,9 @@ def cmd_campaign(args):
             return 1
 
         try:
-            manager.delete(args.campaign_id)
+            if not manager.delete(args.campaign_id):
+                error(f"Campaign not found: {args.campaign_id}")
+                return 1
             success("Campaign deleted")
             return 0
         except Exception as e:
@@ -1033,6 +1259,9 @@ def cmd_campaign(args):
                 variant_type=variant_type,
                 value=args.variant_value
             )
+            if not variant:
+                error(f"Campaign not found: {args.campaign_id}")
+                return 1
             success(f"Added variant: {args.variant_name}")
             key_value("Type", variant.type.value)
             return 0
@@ -1062,17 +1291,18 @@ def setup_logging(verbose: bool = False):
 def main():
     """Main CLI entry point"""
     parser = argparse.ArgumentParser(
-        prog='bob',
+        prog='bob-mailer',
         description=f'{Colors.BOLD}BOB Mailer{Colors.RESET} - Break Ordinary Boundaries',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"""
 {Colors.DIM}Examples:{Colors.RESET}
-  bob test                           Send test email
-  bob send --to user@example.com --subject "Hi" --html "<p>Hello</p>"
-  bob enqueue --to user@example.com --subject "Hi" --priority high
-  bob worker                         Start background worker
-  bob stats                          Show statistics
-  bob analytics                      Show analytics dashboard
+  bob-mailer serve                   Start unified API + Worker + Scheduler
+  bob-mailer test --to you@dom.com   Send controlled test email
+  bob-mailer send --to user@example.com --subject "Hi" --html "<p>Hello</p>"
+  bob-mailer enqueue --to user@example.com --subject "Hi" --priority high
+  bob-mailer worker                  Start background worker only
+  bob-mailer stats                   Show statistics
+  bob-mailer analytics               Show analytics dashboard
 
 {Colors.DIM}Documentation:{Colors.RESET}
   https://github.com/MirchiBada/BOB-Mailer
@@ -1103,10 +1333,27 @@ def main():
     p.add_argument('--priority', '-p', choices=['critical', 'high', 'normal', 'low', 'bulk'],
                    default='normal', help='Job priority')
 
+    # serve (unified one-command runtime)
+    p = subparsers.add_parser('serve', help='Start unified runtime (API + Worker + Scheduler)')
+    p.add_argument('--host', '-H', default=settings.api_host, help='Host to bind')
+    p.add_argument('--port', '-p', type=int, default=settings.api_port, help='Port to listen on')
+    p.add_argument('--worker-interval', type=float, default=settings.worker_poll_interval,
+                   help='Worker poll interval (seconds)')
+    p.add_argument('--worker-max-jobs', type=int, default=settings.worker_max_jobs_per_cycle,
+                   help='Worker max jobs per cycle')
+    p.add_argument('--scheduler-interval', type=float, default=float(settings.scheduler_check_interval),
+                   help='Scheduler tick interval (seconds)')
+    p.add_argument('--no-worker', action='store_true', help='Disable background worker')
+    p.add_argument('--no-scheduler', action='store_true', help='Disable autonomous scheduler')
+    p.add_argument('--allow-insecure-dev', action='store_true',
+                   help='Bypass production secret guardrails (local dev only)')
+
     # worker
     p = subparsers.add_parser('worker', help='Start queue worker')
-    p.add_argument('--interval', '-i', type=float, default=1.0, help='Poll interval (seconds)')
-    p.add_argument('--max-jobs', '-m', type=int, default=10, help='Max jobs per cycle')
+    p.add_argument('--interval', '-i', type=float, default=settings.worker_poll_interval,
+                   help='Poll interval (seconds)')
+    p.add_argument('--max-jobs', '-m', type=int, default=settings.worker_max_jobs_per_cycle,
+                   help='Max jobs per cycle')
 
     # stats
     subparsers.add_parser('stats', help='Show queue statistics')
@@ -1126,6 +1373,27 @@ def main():
     # cancel
     p = subparsers.add_parser('cancel', help='Cancel a job')
     p.add_argument('job_id', help='Job ID')
+
+    # dlq (dead-letter queue)
+    p = subparsers.add_parser('dlq', help='Inspect or replay dead-letter (failed) jobs')
+    p.add_argument('action', choices=['list', 'replay'], help='DLQ action')
+    p.add_argument('job_id', nargs='?', help='Job ID (required for replay)')
+    p.add_argument('--limit', '-l', type=int, default=50, help='Max failed jobs to show')
+
+    # mcp (Model Context Protocol stdio server)
+    subparsers.add_parser('mcp', help='Start zero-dependency MCP stdio server for AI agents')
+
+    # artifact (immutable Template Artifact v1 registry)
+    p = subparsers.add_parser('artifact', help='Manage immutable Template Artifact v1 revisions')
+    p.add_argument('action', choices=['list', 'show', 'publish'], help='Artifact action')
+    p.add_argument('artifact_id', nargs='?', help='Artifact ID (for show)')
+    p.add_argument('--revision', type=int, help='Artifact revision (for show)')
+    p.add_argument('--file', '-f', help='Path to artifact JSON file (for publish)')
+    p.add_argument('--limit', '-l', type=int, default=50, help='Max artifacts to list')
+
+    # backup
+    p = subparsers.add_parser('backup', help='Create a consistent hot SQLite backup')
+    p.add_argument('--output', '-o', required=True, help='Destination SQLite backup file path')
 
     # cleanup
     p = subparsers.add_parser('cleanup', help='Delete old jobs')
@@ -1198,6 +1466,7 @@ def main():
 
     # Route to handler
     handlers = {
+        'serve': cmd_serve,
         'send': cmd_send,
         'enqueue': cmd_enqueue,
         'worker': cmd_worker,
@@ -1206,6 +1475,10 @@ def main():
         'status': cmd_status,
         'list': cmd_list,
         'cancel': cmd_cancel,
+        'dlq': cmd_dlq,
+        'mcp': cmd_mcp,
+        'artifact': cmd_artifact,
+        'backup': cmd_backup,
         'cleanup': cmd_cleanup,
         'test': cmd_test,
         'config': cmd_config,

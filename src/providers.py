@@ -61,7 +61,14 @@ def _zeptomail_factory(**kwargs: Any) -> EmailProvider:
     return ZeptoMailer(**kwargs)
 
 
+def _smtp_factory(**kwargs: Any) -> EmailProvider:
+    from .providers_smtp import SMTPMailer
+
+    return SMTPMailer(**kwargs)
+
+
 provider_registry.register("zeptomail", _zeptomail_factory)
+provider_registry.register("smtp", _smtp_factory)
 
 
 def get_provider(name: str | None = None, **kwargs: Any) -> EmailProvider:

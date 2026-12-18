@@ -112,6 +112,13 @@ class Scheduler:
             callback=self._task_recover_stale_jobs
         )
 
+        # Drain durable webhook callback outbox every 30 seconds
+        self.add_task(
+            name="webhook_outbox_processor",
+            interval_seconds=30,
+            callback=self._task_process_webhook_outbox
+        )
+
     # =========================================================================
     # Task Management
     # =========================================================================
@@ -165,10 +172,15 @@ class Scheduler:
 
         logger.info("BOB Scheduler started - Autonomous mode active")
 
-        # Run startup tasks
+        # Run startup tasks; anchor non-startup tasks to now so they wait
+        # their configured interval instead of firing immediately on tick 1.
         for task in self._tasks:
-            if task.run_on_start and task.enabled:
+            if not task.enabled:
+                continue
+            if task.run_on_start:
                 self._run_task(task)
+            elif task.last_run is None:
+                task.last_run = self._start_time
 
         if blocking:
             self._run_loop()
@@ -185,6 +197,9 @@ class Scheduler:
 
     def _setup_signals(self):
         """Setup signal handlers"""
+        if threading.current_thread() is not threading.main_thread():
+            return
+
         def handle_signal(signum, frame):
             logger.info(f"Signal {signum} received")
             self._running = False
@@ -329,16 +344,18 @@ class Scheduler:
                 # bounces are temporary and must not suppress a recipient.
                 cutoff = utc_iso(utc_now() - timedelta(days=1))
                 rows = conn.execute("""
-                    SELECT DISTINCT recipient
+                    SELECT DISTINCT LOWER(TRIM(recipient)) AS recipient
                     FROM analytics_events
                     WHERE event_type = 'bounced'
                     AND timestamp > ?
                     AND recipient IS NOT NULL
-                    AND recipient NOT IN (SELECT email FROM email_suppressions)
+                    AND LOWER(TRIM(recipient)) NOT IN (SELECT LOWER(email) FROM email_suppressions)
                 """, (cutoff,)).fetchall()
 
                 for row in rows:
-                    email = row['recipient'] if isinstance(row, dict) else row[0]
+                    email = (row['recipient'] if isinstance(row, dict) else row[0]).strip().lower()
+                    if not email:
+                        continue
                     conn.execute("""
                         INSERT OR IGNORE INTO email_suppressions (email, reason, source, created_at)
                         VALUES (?, 'hard_bounce', 'auto', ?)
@@ -375,14 +392,27 @@ class Scheduler:
 
             queue = get_queue()
 
+            now = utc_now()
             recovered = queue.jobs.recover_stale_jobs(
-                utc_now() - timedelta(seconds=settings.worker_lease_seconds)
+                stale_before=now - timedelta(seconds=settings.worker_lease_seconds),
+                lease_cutoff=now,
             )
             if recovered:
                 logger.warning("Recovered %s stale jobs", recovered)
 
         except Exception as e:
             logger.error(f"Stale job recovery error: {e}")
+
+    def _task_process_webhook_outbox(self):
+        """Retry durable webhook callbacks that previously failed."""
+        try:
+            from .webhooks import get_webhook_handler
+
+            result = get_webhook_handler().process_outbox(limit=50)
+            if result.get("processed", 0) > 0:
+                logger.info("Webhook outbox processed: %s", result)
+        except Exception as e:
+            logger.error(f"Webhook outbox processing error: {e}")
 
     # =========================================================================
     # Stats
