@@ -5,7 +5,7 @@ This quick start covers local verification, offline Mailpit development, and one
 ## 1. Install & Verify Locally
 
 ```bash
-git clone https://github.com/MirchiBada/BOB-Mailer.git
+git clone https://github.com/div197/BOB-Mailer.git
 cd BOB-Mailer
 uv sync --extra dev
 uv run --frozen --extra dev pytest -q

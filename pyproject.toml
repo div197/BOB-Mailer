@@ -5,11 +5,35 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "bob-mailer"
 dynamic = ["version"]
-description = "Break Ordinary Boundaries transactional email system"
+description = "Break Ordinary Boundaries — Sovereign transactional email runtime with SQLite WAL queue, immutable templates, signed webhooks, RFC 8058 unsubscribe, OpenAPI 3.1, and MCP server"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
 license = { text = "MIT" }
-authors = [{ name = "BOB Mailer contributors" }]
+authors = [{ name = "Divyanshu Singh Chouhan (@div197)" }]
+keywords = [
+    "email",
+    "transactional-email",
+    "zeptomail",
+    "smtp",
+    "sqlite",
+    "openapi",
+    "mcp",
+    "model-context-protocol",
+    "rfc-8058",
+    "ai-agents",
+    "bob-series",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Communications :: Email",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 dependencies = [
     "python-dotenv==1.2.2",
     "pydantic==2.13.4",
@@ -31,6 +55,14 @@ dev = [
 
 [project.scripts]
 bob-mailer = "src.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/div197/BOB-Mailer"
+Repository = "https://github.com/div197/BOB-Mailer"
+Documentation = "https://github.com/div197/BOB-Mailer/tree/main/docs"
+Issues = "https://github.com/div197/BOB-Mailer/issues"
+Changelog = "https://github.com/div197/BOB-Mailer/blob/main/CHANGELOG.md"
+Organization = "https://abcsteps.com/"
 
 [tool.setuptools.dynamic]
 version = { attr = "src.version.__version__" }

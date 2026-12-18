@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/div197/BOB-Mailer/security/advisories/new
+    about: Never open a public issue for security bugs or credential exposure — report privately here.
+  - name: Documentation & API Reference
+    url: https://github.com/div197/BOB-Mailer/blob/main/docs/API-REFERENCE.md
+    about: Check the full OpenAPI 3.1 reference, CLI guide, and operational runbook first.

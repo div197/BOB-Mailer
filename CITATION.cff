@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+title: "BOB Mailer (Break Ordinary Boundaries)"
+message: "If you use or build on BOB Mailer in your software, infrastructure, or research, please cite it using the metadata below."
+type: software
+version: "3.0.0"
+date-released: "2026-12-18"
+license: MIT
+repository-code: "https://github.com/div197/BOB-Mailer"
+url: "https://github.com/div197/BOB-Mailer"
+authors:
+  - family-names: "Chouhan"
+    given-names: "Divyanshu Singh"
+    alias: "div197"
+    affiliation: "ABCsteps (ABC Steps Technologies Pvt Ltd, Jodhpur, India)"
+keywords:
+  - transactional-email
+  - email-queue
+  - sqlite-wal
+  - zeptomail
+  - smtp
+  - rfc-8058
+  - openapi
+  - mcp
+  - model-context-protocol
+  - python
+  - docker
+  - bob-series

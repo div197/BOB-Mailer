@@ -1,0 +1,37 @@
+name: Bug Report
+description: Report a reproducible bug or contract violation in BOB Mailer
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! **Never paste live API keys, ZeptoMail tokens, webhook secrets, or real recipient email addresses.**
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear, concise description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Exact CLI/API commands or minimal pytest snippet to reproduce locally.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, Docker/OrbStack version, and EMAIL_PROVIDER (zeptomail / smtp).
+      placeholder: "macOS 15, Python 3.14, OrbStack Docker, EMAIL_PROVIDER=smtp"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Logs / Output
+      description: Paste redacted logs or traceback (confirm zero secrets or PII).
+      render: shell

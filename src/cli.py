@@ -1305,7 +1305,7 @@ def main():
   bob-mailer analytics               Show analytics dashboard
 
 {Colors.DIM}Documentation:{Colors.RESET}
-  https://github.com/MirchiBada/BOB-Mailer
+  https://github.com/div197/BOB-Mailer
 """
     )
     parser.add_argument('-v', '--verbose', action='store_true', help='Verbose output')
