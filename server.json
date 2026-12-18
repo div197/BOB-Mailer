@@ -1,0 +1,42 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.div197/bob-mailer",
+  "title": "BOB Mailer",
+  "description": "Sovereign transactional email runtime in one SQLite-backed container — idempotent queue, immutable template artifacts, signed webhooks, RFC 8058 unsubscribe, OpenAPI 3.1, and 8-tool MCP stdio server.",
+  "version": "3.0.0",
+  "repository": {
+    "url": "https://github.com/div197/BOB-Mailer",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "bob-mailer",
+      "version": "3.0.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "description": "Start the zero-dependency JSON-RPC 2.0 MCP stdio server"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "DATABASE_URL",
+          "description": "SQLite database URL (e.g. sqlite:////data/bob_mailer.db)",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "EMAIL_PROVIDER",
+          "description": "Registered provider adapter: zeptomail or smtp",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,191 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "BOB Mailer API",
+    "version": "3.0.0",
+    "description": "Local-first, agent-first transactional email delivery API with durable SQLite queueing, Idempotency-Key deduplication, immutable Template Artifact v1 provenance, dead-letter replay, signed webhook outbox, campaigns, analytics, and Prometheus metrics."
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
+      },
+      "ApiKeyAuth": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-Key"
+      }
+    }
+  },
+  "security": [
+    {
+      "BearerAuth": []
+    },
+    {
+      "ApiKeyAuth": []
+    }
+  ],
+  "paths": {
+    "/api/health/live": {
+      "get": {
+        "summary": "Public liveness probe",
+        "security": []
+      }
+    },
+    "/api/health/ready": {
+      "get": {
+        "summary": "Public readiness probe",
+        "security": []
+      }
+    },
+    "/api/health": {
+      "get": {
+        "summary": "Authenticated detailed health report"
+      }
+    },
+    "/api/version": {
+      "get": {
+        "summary": "Public version metadata",
+        "security": []
+      }
+    },
+    "/api/openapi.json": {
+      "get": {
+        "summary": "OpenAPI 3.1 specification",
+        "security": []
+      }
+    },
+    "/api/send": {
+      "post": {
+        "summary": "Immediate provider submission"
+      }
+    },
+    "/api/send/batch": {
+      "post": {
+        "summary": "Immediate batch provider submission"
+      }
+    },
+    "/api/queue/enqueue": {
+      "post": {
+        "summary": "Persist an email job into the durable queue",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "description": "Deduplicates retries with identical payload; returns 409 on payload conflict."
+          }
+        ]
+      }
+    },
+    "/api/queue/stats": {
+      "get": {
+        "summary": "Queue counts and recent submission rate"
+      }
+    },
+    "/api/queue/jobs": {
+      "get": {
+        "summary": "List queued jobs with status/limit/offset"
+      }
+    },
+    "/api/queue/jobs/{job_id}": {
+      "get": {
+        "summary": "Inspect one queued job including artifact provenance"
+      },
+      "delete": {
+        "summary": "Cancel a pending or scheduled job"
+      }
+    },
+    "/api/queue/jobs/{job_id}/events": {
+      "get": {
+        "summary": "Inspect ordered per-job lifecycle timeline"
+      }
+    },
+    "/api/queue/jobs/{job_id}/retry": {
+      "post": {
+        "summary": "Replay a permanently failed (DLQ) job"
+      }
+    },
+    "/api/queue/dlq": {
+      "get": {
+        "summary": "List permanently failed (dead-letter) jobs"
+      }
+    },
+    "/api/analytics": {
+      "get": {
+        "summary": "Aggregated delivery and engagement metrics"
+      }
+    },
+    "/api/campaigns": {
+      "get": {
+        "summary": "List campaigns"
+      },
+      "post": {
+        "summary": "Create a draft campaign"
+      }
+    },
+    "/api/campaigns/{campaign_id}": {
+      "get": {
+        "summary": "Inspect campaign state and metrics"
+      },
+      "delete": {
+        "summary": "Delete a non-running campaign"
+      }
+    },
+    "/api/campaigns/{campaign_id}/start": {
+      "post": {
+        "summary": "Start a draft/scheduled campaign"
+      }
+    },
+    "/api/campaigns/{campaign_id}/pause": {
+      "post": {
+        "summary": "Pause a running campaign"
+      }
+    },
+    "/api/campaigns/{campaign_id}/resume": {
+      "post": {
+        "summary": "Resume a paused campaign"
+      }
+    },
+    "/api/webhooks/zeptomail": {
+      "post": {
+        "summary": "Signed ZeptoMail webhook ingress (producer-signature HMAC-SHA256)",
+        "security": []
+      }
+    },
+    "/api/webhooks/outbox": {
+      "get": {
+        "summary": "Durable webhook callback outbox status counts"
+      }
+    },
+    "/api/artifacts": {
+      "get": {
+        "summary": "List published immutable Template Artifact v1 revisions"
+      },
+      "post": {
+        "summary": "Publish a new immutable Template Artifact v1 revision"
+      }
+    },
+    "/api/artifacts/{artifact_id}": {
+      "get": {
+        "summary": "Inspect latest or specific immutable Template Artifact v1 revision"
+      }
+    },
+    "/api/unsubscribe/{token}": {
+      "post": {
+        "summary": "Public RFC 8058 one-click unsubscribe endpoint (HMAC-signed token)",
+        "security": []
+      }
+    },
+    "/api/metrics": {
+      "get": {
+        "summary": "Prometheus text exposition metrics"
+      }
+    }
+  }
+}

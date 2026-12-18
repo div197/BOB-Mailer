@@ -476,11 +476,10 @@ def version_info(request: Request):
     })
 
 
-@router.get('/api/openapi.json')
-def openapi_spec(request: Request):
-    """Machine-readable OpenAPI 3.1.0 contract for agents and SDK generators."""
+def build_openapi_spec() -> dict[str, Any]:
+    """Build the machine-readable OpenAPI 3.1.0 specification dictionary."""
     from . import __version__
-    spec = {
+    return {
         "openapi": "3.1.0",
         "info": {
             "title": "BOB Mailer API",
@@ -564,7 +563,12 @@ def openapi_spec(request: Request):
             "/api/metrics": {"get": {"summary": "Prometheus text exposition metrics"}},
         },
     }
-    return json_response(spec, 200)
+
+
+@router.get('/api/openapi.json')
+def openapi_spec(request: Request):
+    """Machine-readable OpenAPI 3.1.0 contract for agents and SDK generators."""
+    return json_response(build_openapi_spec(), 200)
 
 
 # Email Sending

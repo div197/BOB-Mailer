@@ -215,7 +215,14 @@ Add to your MCP client configuration:
 | `bob_list_artifacts` | List published immutable `TemplateArtifact v1` revisions |
 | `bob_webhook_outbox_stats` | Inspect durable webhook callback outbox health & dead letters |
 
-For HTTP-based agents and SDK generators, machine-readable OpenAPI 3.1 documentation is served live at `GET /api/openapi.json` (26 paths). See [docs/API-REFERENCE.md](docs/API-REFERENCE.md) and [docs/CLI-REFERENCE.md](docs/CLI-REFERENCE.md).
+For HTTP-based agents and SDK generators, machine-readable OpenAPI 3.1 documentation is committed in [docs/openapi.json](docs/openapi.json) and served live at `GET /api/openapi.json` (26 paths).
+
+**Portable Agent Skill & MCP Registry Manifest**:
+- **[`skills/bob-mailer-operator/SKILL.md`](skills/bob-mailer-operator/SKILL.md)** — Portable agent skill encoding the `Submitted != Delivered` truth boundary, deterministic `Idempotency-Key` rules, DLQ triage protocol, and zero-secret guardrails for Claude Code, Codex, Antigravity, Cursor, and Gemini CLI.
+- **[`server.json`](server.json)** — Official MCP Registry manifest (`io.github.div197/bob-mailer`).
+- **[`docs/AGENT-INTEGRATIONS.md`](docs/AGENT-INTEGRATIONS.md)** — Copy-paste setup for Antigravity, Claude Code, Claude Desktop, Codex, Cursor, Gemini CLI, Windsurf, and Docker `exec`.
+
+See [docs/API-REFERENCE.md](docs/API-REFERENCE.md) and [docs/CLI-REFERENCE.md](docs/CLI-REFERENCE.md).
 
 ---
 
@@ -225,7 +232,7 @@ BOB Mailer enforces a strict separation between **local automated proof** and **
 
 | Boundary | Verified Status |
 |---|---|
-| **Local Automated Suite** | **60 / 60 `pytest` contracts passing**, `ruff check` clean, `compileall` clean, `uv lock --check` clean, `pip-audit` **0 known CVEs**, Compose configs valid, `bob-mailer mcp` stdio smoke test passing. |
+| **Local Automated Suite** | **61 / 61 `pytest` contracts passing**, `ruff check` clean, `compileall` clean, `uv lock --check` clean, `pip-audit` **0 known CVEs**, Compose configs valid, `bob-mailer mcp` stdio smoke test passing. |
 | **Offline Mailpit SMTP E2E** | **Verified** via `docker-compose.dev.yml`: `Idempotency-Key` replay (`X-Idempotent-Replayed: true`), `409 IDEMPOTENCY_CONFLICT`, `['enqueued', 'processing', 'submitted']` timeline, and Mailpit REST API capture with `X-BOB-Client-Reference`. |
 | **Live Production Runtime** | **Verified** on OrbStack Docker (`uid=10001`, `APP_ENV=production`, `5/5` healthy components, `PRAGMA user_version = 4`, zero-loss persistence across restarts and v3.1 → v3.2 upgrade), live ZeptoMail India HTTP `201` submission with real `request_id`, and visual Gmail Primary Inbox receipt. |
 | **Operator-Specific External Gates** | Public HTTPS webhook reverse proxy + ZeptoMail dashboard webhook registration, scheduled off-host `bob-mailer backup` runs, and provider token rotation remain deployment-time operator tasks. |
@@ -238,7 +245,8 @@ BOB Mailer enforces a strict separation between **local automated proof** and **
 | Guide | What It Covers |
 |---|---|
 | [docs/QUICKSTART.md](docs/QUICKSTART.md) | 5-minute local, offline Mailpit, and Docker setup |
-| [docs/API-REFERENCE.md](docs/API-REFERENCE.md) | All 26 REST endpoints, auth, idempotency, rate limits, RFC 8058 & OpenAPI 3.1 |
+| [docs/API-REFERENCE.md](docs/API-REFERENCE.md) | All 26 REST endpoints, auth, idempotency, rate limits, RFC 8058 & [docs/openapi.json](docs/openapi.json) |
+| [docs/AGENT-INTEGRATIONS.md](docs/AGENT-INTEGRATIONS.md) | MCP client configs (Antigravity, Claude, Codex, Cursor, Gemini CLI, Docker) & [Agent Skill](skills/bob-mailer-operator/SKILL.md) |
 | [docs/CLI-REFERENCE.md](docs/CLI-REFERENCE.md) | Every `bob-mailer` command (`serve`, `mcp`, `dlq`, `artifact`, `backup`, `enqueue`, `test`, ...) |
 | [docs/DEPLOYMENT-OPERATIONS.md](docs/DEPLOYMENT-OPERATIONS.md) | Docker/OrbStack, Caddy/nginx/`cloudflared` HTTPS, hot backups, rollback |
 | [docs/WEBHOOK-OPERATIONS.md](docs/WEBHOOK-OPERATIONS.md) | Signed ZeptoMail webhook ingress, replay protection, durable outbox |

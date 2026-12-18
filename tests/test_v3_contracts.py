@@ -1695,3 +1695,31 @@ def test_api_rate_limiter_enforces_429_and_exempts_liveness_probes(monkeypatch):
     finally:
         server.stop()
         api_module.api_rate_limiter.reset()
+
+
+def test_public_agent_manifests_and_static_openapi_stay_in_sync():
+    from pathlib import Path
+    from src.api import build_openapi_spec
+    from src.version import __version__
+
+    repo_root = Path(__file__).resolve().parent.parent
+
+    # 1. Static docs/openapi.json matches live build_openapi_spec()
+    static_openapi = json.loads((repo_root / "docs" / "openapi.json").read_text(encoding="utf-8"))
+    assert static_openapi == build_openapi_spec()
+    assert len(static_openapi["paths"]) == 26
+
+    # 2. MCP Registry server.json matches release version and repo identity
+    server_manifest = json.loads((repo_root / "server.json").read_text(encoding="utf-8"))
+    assert server_manifest["name"] == "io.github.div197/bob-mailer"
+    assert server_manifest["version"] == __version__
+    assert server_manifest["repository"]["url"] == "https://github.com/div197/BOB-Mailer"
+
+    # 3. Portable Agent Skill has valid frontmatter and truth-boundary rules
+    skill_text = (
+        repo_root / "skills" / "bob-mailer-operator" / "SKILL.md"
+    ).read_text(encoding="utf-8")
+    assert skill_text.startswith("---\nname: bob-mailer-operator\n")
+    assert "Submitted != Delivered" in skill_text
+    assert "bob_enqueue_email" in skill_text
+    assert (repo_root / "VERSION").read_text(encoding="utf-8").strip() == __version__
