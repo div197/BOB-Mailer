@@ -10,6 +10,8 @@ Comprehensive input sanitization for all entry points:
 - Rate limit protection
 """
 
+import html as html_lib
+from html.parser import HTMLParser
 import re
 import logging
 from typing import Any
@@ -30,17 +32,39 @@ MAX_ATTACHMENT_SIZE = 25_000_000  # 25MB
 MAX_RECIPIENTS = 1000
 MAX_ATTACHMENTS = 10
 
-# Dangerous HTML patterns
-DANGEROUS_TAGS = [
+# Dangerous HTML tags (dropped together with their subtrees)
+DANGEROUS_TAGS = {
     'script', 'iframe', 'object', 'embed', 'form',
-    'input', 'button', 'textarea', 'select', 'applet'
-]
+    'input', 'button', 'textarea', 'select', 'applet',
+    'svg', 'math', 'base', 'meta', 'link', 'noscript',
+}
 
+# Void HTML elements that do not take a closing tag
+_VOID_ELEMENTS = {
+    'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+    'link', 'meta', 'param', 'source', 'track', 'wbr',
+}
+
+# URL-bearing HTML attributes checked for unsafe schemes
+_URL_ATTRIBUTES = {'href', 'src', 'action', 'cite', 'poster', 'background', 'formaction'}
+
+# Additional non-on* dangerous attributes
+_BLOCKED_ATTRIBUTES = {'srcdoc', 'formaction', 'xlink:href'}
+
+# Kept for backward compatibility with callers inspecting DANGEROUS_ATTRIBUTES
 DANGEROUS_ATTRIBUTES = [
     'onclick', 'onload', 'onerror', 'onmouseover', 'onfocus',
     'onblur', 'onsubmit', 'onreset', 'onchange', 'onkeydown',
-    'onkeyup', 'onkeypress', 'javascript:'
+    'onkeyup', 'onkeypress', 'ontoggle', 'onanimationstart', 'javascript:'
 ]
+
+_UNSAFE_URL_PREFIXES = (
+    'javascript:',
+    'vbscript:',
+    'data:text/html',
+    'data:image/svg',
+    'data:application/',
+)
 
 # Email regex (RFC 5322 simplified)
 EMAIL_REGEX = re.compile(
@@ -176,13 +200,14 @@ def sanitize_subject(subject: str) -> SanitizeResult:
     # Strip whitespace
     cleaned = subject.strip()
 
+    # Replace newlines with spaces before removing remaining control characters
+    # so adjacent words are not glued together (email header injection prevention).
+    if '\n' in cleaned or '\r' in cleaned:
+        warnings.append("Removed newline characters from subject")
+        cleaned = cleaned.replace('\r', ' ').replace('\n', ' ')
+
     # Remove control characters (except space)
     cleaned = ''.join(c for c in cleaned if c == ' ' or (c.isprintable() and ord(c) >= 32))
-
-    # Remove newlines (email injection prevention)
-    if '\n' in subject or '\r' in subject:
-        warnings.append("Removed newline characters from subject")
-        cleaned = cleaned.replace('\n', ' ').replace('\r', ' ')
 
     # Collapse multiple spaces
     cleaned = ' '.join(cleaned.split())
@@ -202,16 +227,115 @@ def sanitize_subject(subject: str) -> SanitizeResult:
 # HTML Sanitization
 # =============================================================================
 
+def _is_unsafe_url(value: str) -> bool:
+    """Detect unsafe URL schemes even when obfuscated with entities or whitespace."""
+    unescaped = html_lib.unescape(value)
+    normalized = ''.join(
+        ch for ch in unescaped if ch.isprintable() and not ch.isspace()
+    ).lower()
+    return normalized.startswith(_UNSAFE_URL_PREFIXES)
+
+
+class _SafeHTMLSanitizer(HTMLParser):
+    """Token-level HTML sanitizer immune to regex bypasses."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.parts: list[str] = []
+        self.warnings: list[str] = []
+        self.modified = False
+        self._skip_stack: list[str] = []
+
+    def _format_attrs(self, attrs: list[tuple[str, str | None]]) -> str:
+        formatted: list[str] = []
+        for raw_name, raw_value in attrs:
+            name = (raw_name or '').strip()
+            if not name:
+                continue
+            lower_name = name.lower()
+            if lower_name.startswith('on') or lower_name in _BLOCKED_ATTRIBUTES:
+                self.warnings.append(f"Removed {lower_name} attribute")
+                self.modified = True
+                continue
+            if raw_value is None:
+                formatted.append(f" {name}")
+                continue
+            if lower_name in _URL_ATTRIBUTES and _is_unsafe_url(raw_value):
+                self.warnings.append(f"Neutralized unsafe URL in {lower_name} attribute")
+                self.modified = True
+                formatted.append(f' {name}="#"')
+                continue
+            escaped_value = html_lib.escape(html_lib.unescape(raw_value), quote=True)
+            formatted.append(f' {name}="{escaped_value}"')
+        return ''.join(formatted)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
+        lower = tag.lower()
+        if lower in DANGEROUS_TAGS:
+            self.warnings.append(f"Removed <{lower}> tag")
+            self.modified = True
+            if lower not in _VOID_ELEMENTS:
+                self._skip_stack.append(lower)
+            return
+        if self._skip_stack:
+            return
+        self.parts.append(f"<{tag}{self._format_attrs(attrs)}>")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]):
+        lower = tag.lower()
+        if lower in DANGEROUS_TAGS:
+            self.warnings.append(f"Removed <{lower}> tag")
+            self.modified = True
+            return
+        if self._skip_stack:
+            return
+        self.parts.append(f"<{tag}{self._format_attrs(attrs)} />")
+
+    def handle_endtag(self, tag: str):
+        lower = tag.lower()
+        if self._skip_stack:
+            if lower in self._skip_stack:
+                while self._skip_stack:
+                    popped = self._skip_stack.pop()
+                    if popped == lower:
+                        break
+            return
+        if lower in DANGEROUS_TAGS:
+            self.modified = True
+            return
+        self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data: str):
+        if not self._skip_stack:
+            self.parts.append(data)
+
+    def handle_entityref(self, name: str):
+        if not self._skip_stack:
+            self.parts.append(f"&{name};")
+
+    def handle_charref(self, name: str):
+        if not self._skip_stack:
+            self.parts.append(f"&#{name};")
+
+    def handle_comment(self, data: str):
+        if not self._skip_stack:
+            self.parts.append(f"<!--{data}-->")
+
+    def handle_decl(self, decl: str):
+        if not self._skip_stack:
+            self.parts.append(f"<!{decl}>")
+
+
 def sanitize_html(html_content: str) -> SanitizeResult:
     """
-    Sanitize HTML content
+    Sanitize HTML content using an HTML parser.
 
-    - Removes dangerous tags and attributes
-    - Limits size
-    - Normalizes encoding
+    - Removes dangerous tags and their subtrees
+    - Strips all event-handler (on*) and active attributes
+    - Neutralizes obfuscated javascript:/vbscript:/data: URLs
+    - Preserves clean compiled HTML byte-for-byte when no hazards are found
     """
     errors = []
-    warnings = []
 
     if not html_content:
         return SanitizeResult(False, None, ["HTML content is required"], [])
@@ -219,40 +343,14 @@ def sanitize_html(html_content: str) -> SanitizeResult:
     # Check size
     if len(html_content.encode('utf-8')) > MAX_HTML_LENGTH:
         errors.append(f"HTML content exceeds maximum size of {MAX_HTML_LENGTH // 1_000_000}MB")
-        return SanitizeResult(False, None, errors, warnings)
+        return SanitizeResult(False, None, errors, [])
 
-    cleaned = html_content
+    parser = _SafeHTMLSanitizer()
+    parser.feed(html_content)
+    parser.close()
 
-    # Remove dangerous tags
-    for tag in DANGEROUS_TAGS:
-        pattern = re.compile(f'<{tag}[^>]*>.*?</{tag}>', re.IGNORECASE | re.DOTALL)
-        if pattern.search(cleaned):
-            warnings.append(f"Removed <{tag}> tag")
-            cleaned = pattern.sub('', cleaned)
-
-        # Also remove self-closing versions
-        pattern = re.compile(f'<{tag}[^>]*/>', re.IGNORECASE)
-        cleaned = pattern.sub('', cleaned)
-
-    # Remove dangerous attributes, including unquoted HTML attribute values.
-    for attr in DANGEROUS_ATTRIBUTES:
-        pattern = re.compile(
-            rf'\s+{re.escape(attr)}\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)',
-            re.IGNORECASE,
-        )
-        if pattern.search(cleaned):
-            warnings.append(f"Removed {attr} attribute")
-            cleaned = pattern.sub('', cleaned)
-
-    # Remove script URLs from every URL-bearing attribute, not only href.
-    cleaned = re.sub(
-        r'((?:href|src|action)\s*=\s*)(["\'])\s*javascript:[^"\']*\2',
-        r'\1\2#\2',
-        cleaned,
-        flags=re.IGNORECASE,
-    )
-
-    return SanitizeResult(True, cleaned, errors, warnings)
+    cleaned = ''.join(parser.parts) if parser.modified else html_content
+    return SanitizeResult(True, cleaned, errors, parser.warnings)
 
 
 # =============================================================================
@@ -435,9 +533,27 @@ def sanitize_email_request(
         errors.extend(attach_result.errors)
         warnings.extend(attach_result.warnings)
 
-    # Pass through other safe fields
-    safe_fields = ['from_email', 'from_name', 'reply_to', 'track_clicks', 'track_opens', 'client_reference', 'priority']
-    for field in safe_fields:
+    # Sanitize optional address fields (from_email, reply_to)
+    for addr_field in ('from_email', 'reply_to'):
+        if addr_field in kwargs and kwargs[addr_field] is not None:
+            addr_res = sanitize_email(kwargs[addr_field])
+            if not addr_res.valid:
+                errors.extend([f"{addr_field}: {e}" for e in addr_res.errors])
+            else:
+                sanitized[addr_field] = addr_res.value
+            warnings.extend(addr_res.warnings)
+
+    # Sanitize optional header-like text fields against CR/LF injection
+    for text_field in ('from_name', 'client_reference'):
+        if text_field in kwargs and kwargs[text_field] is not None:
+            raw_val = str(kwargs[text_field]).strip()
+            if any(ord(c) < 32 for c in raw_val):
+                errors.append(f"{text_field} cannot contain control characters")
+            elif raw_val:
+                sanitized[text_field] = raw_val
+
+    # Pass through boolean/numeric safe fields
+    for field in ('track_clicks', 'track_opens', 'priority'):
         if field in kwargs and kwargs[field] is not None:
             sanitized[field] = kwargs[field]
 

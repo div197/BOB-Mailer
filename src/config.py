@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     # ===========================================
     email_provider: str = Field(
         default="zeptomail",
-        description="Registered provider adapter name"
+        description="Registered provider adapter name (zeptomail, smtp)"
     )
     zeptomail_api_key: str = Field(
         default="",
@@ -62,6 +62,19 @@ class Settings(BaseSettings):
         description="ZeptoMail Template API endpoint",
         validation_alias=AliasChoices("ZEPTOMAIL_TEMPLATE_URL", "ZEPOMAIL_TEMPLATE_URL"),
     )
+
+    # ===========================================
+    # SMTP PROVIDER CONFIGURATION (Optional / Local Mailpit)
+    # ===========================================
+    smtp_host: str = "127.0.0.1"
+    smtp_port: int = 1025
+    smtp_username: str = ""
+    smtp_password: str = Field(default="", repr=False)
+    smtp_use_tls: bool = False
+    smtp_use_ssl: bool = False
+    smtp_timeout: float = 15.0
+    smtp_from_email: str = ""
+    smtp_from_name: str = ""
 
     # ===========================================
     # EMAIL TRACKING & FEATURES
@@ -113,7 +126,7 @@ class Settings(BaseSettings):
     # ===========================================
     enable_webhooks: bool = False
     webhook_url: str = ""
-    webhook_secret: str = ""
+    webhook_secret: str = Field(default="", repr=False)
     webhook_events: str = "sent,delivered,opened,clicked,bounced,complained"
 
     # ===========================================
@@ -139,7 +152,7 @@ class Settings(BaseSettings):
     # NCERT INTEGRATION (Optional)
     # ===========================================
     ncert_base_url: str = "http://localhost:3002"
-    ncert_api_key: str = ""
+    ncert_api_key: str = Field(default="", repr=False)
 
     # ===========================================
     # API SECURITY & REQUEST LIMITS (v3.0)
@@ -151,18 +164,25 @@ class Settings(BaseSettings):
     api_cors_origins: str = ""
     api_max_body_bytes: int = 1_000_000
     api_request_timeout: float = 30.0
+    api_rate_limit_per_minute: int = 120
+    public_base_url: str = ""
+    unsubscribe_token_ttl_seconds: int = 31_536_000  # 365 days
 
     # ===========================================
-    # WORKER & RETENTION (v3.0)
+    # WORKER & RETENTION (v3.0+)
     # ===========================================
+    worker_poll_interval: float = 1.0
+    worker_max_jobs_per_cycle: int = 10
     worker_lease_seconds: int = 300
     job_retention_days: int = 30
+    idempotency_ttl_seconds: int = 86400
 
     # ===========================================
     # WEBHOOK SECURITY (v3.0)
     # ===========================================
     webhook_signature_ttl_seconds: int = 300
     webhook_require_signature: bool = True
+    webhook_allow_legacy_signature: bool = False
 
     model_config = SettingsConfigDict(
         env_file=".env",

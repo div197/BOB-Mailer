@@ -187,8 +187,15 @@ class Analytics:
     def _connection(self):
         """Get thread-local database connection"""
         if not hasattr(self._local, 'conn') or self._local.conn is None:
-            self._local.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            from pathlib import Path
+            if self.db_path != ":memory:":
+                Path(self.db_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+            self._local.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30.0)
             self._local.conn.row_factory = sqlite3.Row
+            self._local.conn.execute("PRAGMA foreign_keys = ON")
+            self._local.conn.execute("PRAGMA busy_timeout = 30000")
+            self._local.conn.execute("PRAGMA journal_mode = WAL")
+            self._local.conn.execute("PRAGMA synchronous = NORMAL")
         try:
             yield self._local.conn
         except Exception:
@@ -275,6 +282,20 @@ class Analytics:
         self.track_event(event_type, job_id=job_id, recipient=recipient, campaign_id=campaign_id,
                          metadata={"bounce_type": bounce_type} if bounce_type else None)
 
+    def track_complained(self, job_id: str, recipient: str = None, campaign_id: str = None, complaint_type: str = None):
+        """Track spam/feedback-loop complaint"""
+        self.track_event(
+            "complained",
+            job_id=job_id,
+            recipient=recipient,
+            campaign_id=campaign_id,
+            metadata={"complaint_type": complaint_type} if complaint_type else None,
+        )
+
+    def track_unsubscribed(self, job_id: str, recipient: str = None, campaign_id: str = None):
+        """Track recipient unsubscribe"""
+        self.track_event("unsubscribed", job_id=job_id, recipient=recipient, campaign_id=campaign_id)
+
     def track_failed(self, job_id: str, recipient: str = None, campaign_id: str = None, error: str = None):
         """Track send failure"""
         self.track_event("failed", job_id=job_id, recipient=recipient, campaign_id=campaign_id,
@@ -289,12 +310,12 @@ class Analytics:
         Get aggregated metrics for the specified period
 
         Args:
-            days: Number of days to include
+            days: Number of days to include (0 = today only)
 
         Returns:
             EmailMetrics object
         """
-        cutoff = (utc_now() - timedelta(days=days)).strftime('%Y-%m-%d')
+        cutoff = (utc_now() - timedelta(days=max(0, days))).strftime('%Y-%m-%d')
 
         with self._connection() as conn:
             row = conn.execute("""
@@ -358,7 +379,7 @@ class Analytics:
         Returns:
             List of hourly metric dicts
         """
-        cutoff = (utc_now() - timedelta(hours=hours)).isoformat()
+        cutoff = utc_iso(utc_now() - timedelta(hours=hours))
 
         with self._connection() as conn:
             rows = conn.execute("""
@@ -443,7 +464,7 @@ class Analytics:
         Returns:
             Summary dict with all key metrics
         """
-        today_metrics = self.get_metrics(days=1)
+        today_metrics = self.get_metrics(days=0)
         week_metrics = self.get_metrics(days=7)
         month_metrics = self.get_metrics(days=30)
 
@@ -469,7 +490,7 @@ class Analytics:
         Returns:
             Number of deleted events
         """
-        cutoff = (utc_now() - timedelta(days=days)).isoformat()
+        cutoff = utc_iso(utc_now() - timedelta(days=days))
 
         with self._connection() as conn:
             cursor = conn.execute("""

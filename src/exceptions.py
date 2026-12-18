@@ -147,6 +147,17 @@ class AttachmentError(ValidationError):
         )
 
 
+class IdempotencyConflictError(BOBMailerError):
+    """Same Idempotency-Key reused with a different request payload."""
+
+    def __init__(self, key: str):
+        super().__init__(
+            message="Idempotency-Key was already used with a different request payload",
+            code="IDEMPOTENCY_CONFLICT",
+            details={"idempotency_key": key},
+        )
+
+
 # =============================================================================
 # API Errors
 # =============================================================================

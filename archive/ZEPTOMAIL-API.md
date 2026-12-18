@@ -9,7 +9,7 @@
 - **Content-Type**: `application/json`
 
 ### Your Current Credentials
-- **Send Mail Token**: `<REDACTED-ZEPTOMAIL-SEND-MAIL-TOKEN>`
+- **Send Mail Token**: `<REDACTED — store only in untracked .env or secret manager>`
 - **Sender Email**: `noreply@example.com`
 - **Hosted Region**: `zeptomail.zoho.in`
 - **Status**: ✅ Active

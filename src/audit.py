@@ -116,6 +116,17 @@ class AuditEntry:
         }
 
 
+def derive_audit_db_path(main_db_path: str) -> str:
+    """Derive a colocated SQLite audit database path from a main database path."""
+    raw_path = main_db_path.replace('sqlite:///', '')
+    if raw_path == ":memory:":
+        return ":memory:"
+    from pathlib import Path
+    base = Path(raw_path)
+    suffix = base.suffix or ".db"
+    return str(base.with_name(f"{base.stem}_audit{suffix}"))
+
+
 class AuditLogger:
     """
     BOB Mailer Audit Logger
@@ -152,7 +163,7 @@ class AuditLogger:
 
     def __init__(self, db_path: str = None):
         """Initialize audit logger"""
-        self.db_path = db_path or settings.database_url.replace('sqlite:///', '').replace('.db', '_audit.db')
+        self.db_path = db_path or derive_audit_db_path(settings.database_url)
         self._local = threading.local()
         self._init_db()
         logger.info(f"BOB Audit Logger initialized: {self.db_path}")
@@ -167,8 +178,14 @@ class AuditLogger:
     def _connection(self):
         """Get thread-local connection"""
         if not hasattr(self._local, 'conn') or self._local.conn is None:
-            self._local.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            if self.db_path != ":memory:":
+                from pathlib import Path
+                Path(self.db_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+            self._local.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30.0)
             self._local.conn.row_factory = sqlite3.Row
+            self._local.conn.execute("PRAGMA busy_timeout = 30000")
+            self._local.conn.execute("PRAGMA journal_mode = WAL")
+            self._local.conn.execute("PRAGMA synchronous = NORMAL")
         try:
             yield self._local.conn
         except Exception:
@@ -413,6 +430,8 @@ class AuditLogger:
 # =============================================================================
 
 _audit_logger: AuditLogger | None = None
+_audit_loggers_by_path: dict[str, AuditLogger] = {}
+_audit_lock = threading.Lock()
 
 
 def get_audit_logger() -> AuditLogger:
@@ -421,6 +440,19 @@ def get_audit_logger() -> AuditLogger:
     if _audit_logger is None:
         _audit_logger = AuditLogger()
     return _audit_logger
+
+
+def get_audit_logger_for_db(main_db_path: str) -> AuditLogger:
+    """Return a cached AuditLogger colocated beside ``main_db_path``."""
+    audit_path = derive_audit_db_path(main_db_path)
+    if audit_path == ":memory:":
+        return AuditLogger(":memory:")
+    with _audit_lock:
+        existing = _audit_loggers_by_path.get(audit_path)
+        if existing is None:
+            existing = AuditLogger(audit_path)
+            _audit_loggers_by_path[audit_path] = existing
+        return existing
 
 
 # Convenience function

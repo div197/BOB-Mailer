@@ -622,9 +622,9 @@ class EmailPreview:
             <strong>To:</strong> {html.escape(recipient)}
         </div>
         <div class="view-toggle">
-            <button class="active" onclick="setDevice('desktop')">Desktop</button>
-            <button onclick="setDevice('tablet')">Tablet</button>
-            <button onclick="setDevice('mobile')">Mobile</button>
+            <button class="active" onclick="setDevice(event, 'desktop')">Desktop</button>
+            <button onclick="setDevice(event, 'tablet')">Tablet</button>
+            <button onclick="setDevice(event, 'mobile')">Mobile</button>
         </div>
         <div class="actions">
             <button onclick="toggleText()">Plain Text</button>
@@ -642,7 +642,7 @@ class EmailPreview:
                 </div>
             </div>
             <div class="email-body">
-                <iframe id="email-frame" srcdoc="{html.escape(rendered.html)}"></iframe>
+                <iframe id="email-frame" sandbox="" srcdoc="{html.escape(rendered.html, quote=True)}"></iframe>
             </div>
         </div>
 
@@ -655,10 +655,12 @@ class EmailPreview:
         const frame = document.getElementById('device-frame');
         const buttons = document.querySelectorAll('.view-toggle button');
 
-        function setDevice(device) {{
+        function setDevice(evt, device) {{
             frame.className = 'device-frame ' + device;
             buttons.forEach(b => b.classList.remove('active'));
-            event.target.classList.add('active');
+            if (evt && evt.currentTarget) {{
+                evt.currentTarget.classList.add('active');
+            }}
         }}
 
         function toggleText() {{
@@ -667,7 +669,7 @@ class EmailPreview:
         }}
 
         function downloadHtml() {{
-            const html = {json.dumps(rendered.html)};
+            const html = {json.dumps(rendered.html).replace("</", "<\\/").replace("<!--", "<\\!--")};
             const blob = new Blob([html], {{type: 'text/html'}});
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');

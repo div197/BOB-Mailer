@@ -129,7 +129,8 @@ class HealthMonitor:
                 latency_ms=latency,
                 details={
                     "path": db.db_path,
-                    "wal_mode": True
+                    "wal_mode": True,
+                    "schema_version": db.schema_version(),
                 },
                 last_check=utc_iso()
             )
@@ -162,8 +163,29 @@ class HealthMonitor:
 
             endpoint = readiness.get("api_url") or readiness.get("endpoint")
             api_host = urlparse(endpoint).hostname if endpoint else None
-            if api_host:
-                socket.gethostbyname(api_host)
+            if api_host and api_host not in ("127.0.0.1", "localhost", "::1"):
+                dns_error: list[Exception] = []
+
+                def _resolve():
+                    try:
+                        socket.gethostbyname(api_host)
+                    except Exception as exc:
+                        dns_error.append(exc)
+
+                probe = threading.Thread(target=_resolve, daemon=True)
+                probe.start()
+                probe.join(timeout=2.0)
+                if probe.is_alive():
+                    return ComponentHealth(
+                        name="api",
+                        status=HealthStatus.DEGRADED,
+                        message=f"Provider DNS lookup timed out for {api_host}",
+                        latency_ms=(time.time() - start) * 1000,
+                        details={"provider": settings.email_provider, "endpoint": endpoint},
+                        last_check=utc_iso(),
+                    )
+                if dns_error:
+                    raise dns_error[0]
 
             latency = (time.time() - start) * 1000
 
@@ -291,7 +313,7 @@ class HealthMonitor:
         start = time.time()
         try:
             from .templates import TemplateManager
-            tm = TemplateManager()
+            tm = TemplateManager(auto_create_defaults=False)
 
             # List templates
             templates = tm.list_templates()
@@ -570,12 +592,19 @@ class MetricsCollector:
             for key, value in self._gauges.items():
                 lines.append(f"bob_mailer_{key} {value}")
 
-            # Histograms (simplified)
+            # Histograms (place _count/_sum/_avg suffixes before {labels})
             for key, values in self._histograms.items():
                 if values:
-                    lines.append(f"bob_mailer_{key}_count {len(values)}")
-                    lines.append(f"bob_mailer_{key}_sum {sum(values)}")
-                    lines.append(f"bob_mailer_{key}_avg {sum(values)/len(values):.4f}")
+                    if "{" in key:
+                        base_name, label_part = key.split("{", 1)
+                        suffix_labels = "{" + label_part
+                    else:
+                        base_name, suffix_labels = key, ""
+                    lines.append(f"bob_mailer_{base_name}_count{suffix_labels} {len(values)}")
+                    lines.append(f"bob_mailer_{base_name}_sum{suffix_labels} {sum(values)}")
+                    lines.append(
+                        f"bob_mailer_{base_name}_avg{suffix_labels} {sum(values)/len(values):.4f}"
+                    )
 
         return "\n".join(lines)
 

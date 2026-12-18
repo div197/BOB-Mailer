@@ -326,11 +326,14 @@ class CampaignManager:
         """Get thread-local database connection"""
         if not hasattr(self._local, 'conn') or self._local.conn is None:
             from pathlib import Path
-            Path(self.db_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
-            self._local.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            if self.db_path != ":memory:":
+                Path(self.db_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+            self._local.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30.0)
             self._local.conn.row_factory = sqlite3.Row
             self._local.conn.execute("PRAGMA foreign_keys = ON")
             self._local.conn.execute("PRAGMA busy_timeout = 30000")
+            self._local.conn.execute("PRAGMA journal_mode = WAL")
+            self._local.conn.execute("PRAGMA synchronous = NORMAL")
         try:
             yield self._local.conn
         except Exception:
@@ -581,8 +584,32 @@ class CampaignManager:
 
             return [self._row_to_campaign(row) for row in rows]
 
+    _MUTABLE_UPDATE_FIELDS = frozenset({
+        "name",
+        "subject",
+        "html_content",
+        "text_content",
+        "from_email",
+        "from_name",
+        "reply_to",
+        "segment_id",
+        "scheduled_at",
+        "send_window_start",
+        "send_window_end",
+        "timezone",
+        "winner_criteria",
+        "auto_select_winner",
+        "test_duration_hours",
+        "test_percentage",
+        "track_opens",
+        "track_clicks",
+        "client_reference",
+        "tags",
+        "metadata",
+    })
+
     def update(self, campaign_id: str, **updates) -> Campaign | None:
-        """Update campaign"""
+        """Update allowed mutable fields on a draft or scheduled campaign."""
         campaign = self.get(campaign_id)
         if not campaign:
             return None
@@ -590,9 +617,25 @@ class CampaignManager:
         if campaign.status not in [CampaignStatus.DRAFT, CampaignStatus.SCHEDULED]:
             raise ValueError("Cannot update campaign that has started")
 
+        disallowed = set(updates) - self._MUTABLE_UPDATE_FIELDS - {"recipients"}
+        if disallowed:
+            raise ValueError(
+                f"Cannot update protected or unknown campaign fields: {', '.join(sorted(disallowed))}"
+            )
+
+        if "recipients" in updates:
+            raw_recipients = updates.pop("recipients") or []
+            if raw_recipients:
+                res = sanitize_email_list(raw_recipients)
+                if res.errors:
+                    raise ValueError("Invalid campaign recipient list: " + "; ".join(res.errors))
+                campaign.recipients = res.value
+            else:
+                campaign.recipients = []
+            campaign.total_recipients = len(campaign.recipients)
+
         for key, value in updates.items():
-            if hasattr(campaign, key):
-                setattr(campaign, key, value)
+            setattr(campaign, key, value)
 
         campaign.updated_at = utc_iso()
         self._save(campaign)
@@ -897,6 +940,8 @@ class CampaignManager:
                 # Get variant-specific content if A/B testing
                 subject = campaign.subject
                 html_content = campaign.html_content
+                from_email = campaign.from_email
+                from_name = campaign.from_name
 
                 if variant_id and campaign.variants:
                     for variant in campaign.variants:
@@ -905,43 +950,49 @@ class CampaignManager:
                                 subject = variant.value
                             elif variant.type == VariantType.CONTENT:
                                 html_content = variant.value
+                            elif variant.type == VariantType.SENDER and variant.value:
+                                if isinstance(variant.value, dict):
+                                    from_email = variant.value.get("from_email") or from_email
+                                    from_name = variant.value.get("from_name") or from_name
+                                else:
+                                    from_email = str(variant.value)
                             break
 
                 recipients_data.append({
                     'email': email,
                     'subject': subject,
-                    'html_content': html_content
+                    'html_content': html_content,
+                    'from_email': from_email,
+                    'from_name': from_name,
                 })
 
-        # Step 2: Enqueue emails (uses its own connection)
-        job_updates = []
+        # Step 2: Enqueue each recipient and immediately record queued state
+        # so partial failures (e.g. QueueFullError) never double-enqueue on resume.
+        enqueued_count = 0
         for data in recipients_data:
             job = queue.enqueue(
                 to=data['email'],
                 subject=data['subject'],
                 html=data['html_content'],
                 text=campaign.text_content,
-                from_email=campaign.from_email,
-                from_name=campaign.from_name,
+                from_email=data['from_email'],
+                from_name=data['from_name'],
                 reply_to=campaign.reply_to,
                 track_clicks=campaign.track_clicks,
                 track_opens=campaign.track_opens,
                 client_reference=f"campaign:{campaign.id}:{data['email']}",
                 priority=JobPriority.NORMAL.value
             )
-            job_updates.append((job.id, campaign.id, data['email']))
-
-        # Step 3: Update recipient records with job_ids
-        with self._connection() as conn:
-            for job_id, campaign_id, email in job_updates:
+            with self._connection() as conn:
                 conn.execute("""
                     UPDATE campaign_recipients
                     SET job_id = ?, status = 'queued', queued_at = ?
                     WHERE campaign_id = ? AND email = ?
-                """, (job_id, utc_iso(), campaign_id, email))
-            conn.commit()
+                """, (job.id, utc_iso(), campaign.id, data['email']))
+                conn.commit()
+            enqueued_count += 1
 
-        logger.info(f"Enqueued {len(recipients_data)} emails for campaign {campaign.id}")
+        logger.info(f"Enqueued {enqueued_count} emails for campaign {campaign.id}")
 
     def _create_recipient_records(self, campaign: Campaign):
         """Create recipient tracking records"""
@@ -1120,14 +1171,14 @@ class CampaignManager:
             row = conn.execute("""
                 SELECT
                     COUNT(*) as total,
-                    SUM(CASE WHEN status IN ('sent', 'delivered', 'opened', 'clicked', 'bounced', 'soft_bounced', 'complained', 'unsubscribed') THEN 1 ELSE 0 END) as sent,
-                    SUM(CASE WHEN status IN ('delivered', 'opened', 'clicked') THEN 1 ELSE 0 END) as delivered,
-                    SUM(CASE WHEN status IN ('opened', 'clicked') THEN 1 ELSE 0 END) as opened,
-                    SUM(CASE WHEN status = 'clicked' THEN 1 ELSE 0 END) as clicked,
-                    SUM(CASE WHEN status = 'bounced' THEN 1 ELSE 0 END) as bounced,
-                    SUM(CASE WHEN status = 'soft_bounced' THEN 1 ELSE 0 END) as soft_bounced,
-                    SUM(CASE WHEN status = 'complained' THEN 1 ELSE 0 END) as complained,
-                    SUM(CASE WHEN status = 'unsubscribed' THEN 1 ELSE 0 END) as unsubscribed
+                    SUM(CASE WHEN sent_at IS NOT NULL OR status IN ('sent', 'delivered', 'opened', 'clicked', 'bounced', 'soft_bounced', 'complained', 'unsubscribed') THEN 1 ELSE 0 END) as sent,
+                    SUM(CASE WHEN delivered_at IS NOT NULL OR status IN ('delivered', 'opened', 'clicked') THEN 1 ELSE 0 END) as delivered,
+                    SUM(CASE WHEN opened_at IS NOT NULL OR status IN ('opened', 'clicked') THEN 1 ELSE 0 END) as opened,
+                    SUM(CASE WHEN clicked_at IS NOT NULL OR status = 'clicked' THEN 1 ELSE 0 END) as clicked,
+                    SUM(CASE WHEN bounced_at IS NOT NULL OR status = 'bounced' THEN 1 ELSE 0 END) as bounced,
+                    SUM(CASE WHEN soft_bounced_at IS NOT NULL OR status = 'soft_bounced' THEN 1 ELSE 0 END) as soft_bounced,
+                    SUM(CASE WHEN complained_at IS NOT NULL OR status = 'complained' THEN 1 ELSE 0 END) as complained,
+                    SUM(CASE WHEN unsubscribed_at IS NOT NULL OR status = 'unsubscribed' THEN 1 ELSE 0 END) as unsubscribed
                 FROM campaign_recipients
                 WHERE campaign_id = ?
             """, (campaign_id,)).fetchone()
