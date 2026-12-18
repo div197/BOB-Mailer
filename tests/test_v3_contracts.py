@@ -21,6 +21,7 @@ from src.config import Settings, settings
 from src.database import Database, EmailJob, JobRepository, JobStatus, RateLimiter
 from src.exceptions import ValidationError
 from src.health import MetricsCollector
+from src.preview import get_renderer
 from src.providers import EmailProvider, get_provider, provider_registry
 from src.sender import ZeptoMailer
 from src.sanitize import sanitize_email_list, sanitize_email_request
@@ -80,6 +81,40 @@ def test_provider_retry_reuses_one_payload_without_transport_retry(monkeypatch):
     assert len(attempts) == 2
     assert attempts[0] is payload
     assert attempts[1] is payload
+
+
+def test_zeptomail_reply_to_uses_provider_payload_shape():
+    mailer = ZeptoMailer(api_key="unit-test-key")
+    payload = mailer._build_payload(
+        to="person@example.com",
+        subject="Subject",
+        html="<p>Body</p>",
+        reply_to="reply@example.com",
+    )
+
+    assert payload["reply_to"] == [{"address": "reply@example.com"}]
+
+
+def test_email_renderer_produces_safe_html_and_plain_text_fallback():
+    rendered = get_renderer().render(
+        html_content=(
+            '<table role="presentation"><tr><td>'
+            '<h1>Self-only review</h1>'
+            '<p>Unknown fields must not be guessed.</p>'
+            '</td></tr></table>'
+        ),
+        subject="BOB self-test",
+        preview_text="Self-only email rendering test",
+    )
+
+    assert "<html" in rendered.html
+    assert "Self-only review" in rendered.html
+    assert "Unknown fields must not be guessed." in rendered.text
+    assert "<script" not in rendered.html.lower()
+    assert "javascript:" not in rendered.html.lower()
+    assert "{{" not in rendered.html
+    assert "{%" not in rendered.html
+    assert rendered.warnings == []
 
 
 def test_job_claim_is_single_owner_and_leased(tmp_path):

@@ -337,7 +337,7 @@ class ZeptoMailer:
         # Reply-to
         if reply_to:
             payload["reply_to"] = [
-                {"email_address": {"address": reply_to}}
+                {"address": reply_to}
             ]
 
         # Tracking

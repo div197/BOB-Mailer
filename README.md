@@ -172,6 +172,7 @@ tests/
   test_v3_contracts.py   v3 invariant and security regression suite
 docs/
   V3-ARCHITECTURE-RESEARCH.md  research, competition, and upgrade boundary
+  CASE-STUDY-EMPLOYMENT-VERIFICATION.md  redacted real-world workflow validation
   WEBHOOK-OPERATIONS.md         webhook setup, security, tests, and live gate
 ```
 
