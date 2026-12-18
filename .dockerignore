@@ -1,0 +1,23 @@
+# Never bake local secrets, databases, VCS history, or caches into the image.
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+.venv
+.pytest_cache
+.ruff_cache
+__pycache__
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.egg-info
+build
+dist
+archive
+tests
+.DS_Store
+CLAUDE.md

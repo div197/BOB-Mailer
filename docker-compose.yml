@@ -1,0 +1,29 @@
+services:
+  bob-mailer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bob-mailer
+    restart: unless-stopped
+    stop_grace_period: 15s
+    env_file:
+      - .env
+    environment:
+      APP_ENV: "production"
+      DEBUG: "False"
+      API_HOST: "0.0.0.0"
+      API_PORT: "8080"
+      DATABASE_URL: sqlite:////data/bob_mailer.db
+    ports:
+      - "127.0.0.1:${BOB_HOST_PORT:-8090}:8080"
+    volumes:
+      - bob_mailer_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health/live', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  bob_mailer_data:

@@ -1,0 +1,43 @@
+# Offline local development stack with Mailpit SMTP capture sink.
+# Usage: docker compose -f docker-compose.dev.yml up -d --build
+# Mailpit Web UI: http://127.0.0.1:8025
+# BOB Mailer API: http://127.0.0.1:8091
+
+services:
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: bob-mailpit
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8025:8025"
+
+  bob-mailer-dev:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bob-mailer-dev
+    restart: unless-stopped
+    depends_on:
+      - mailpit
+    environment:
+      APP_ENV: "development"
+      DEBUG: "False"
+      EMAIL_PROVIDER: "smtp"
+      SMTP_HOST: "mailpit"
+      SMTP_PORT: "1025"
+      SMTP_USE_TLS: "False"
+      SMTP_FROM_EMAIL: "dev@bob-mailer.local"
+      SMTP_FROM_NAME: "BOB Mailer Dev"
+      API_HOST: "0.0.0.0"
+      API_PORT: "8080"
+      API_AUTH_REQUIRED: "True"
+      API_AUTH_TOKEN: "${BOB_DEV_API_TOKEN:-bob-local-dev-token-0123456789abcdef}"
+      ENABLE_WEBHOOKS: "False"
+      DATABASE_URL: sqlite:////data/bob_mailer_dev.db
+    ports:
+      - "127.0.0.1:8091:8080"
+    volumes:
+      - bob_mailer_dev_data:/data
+
+volumes:
+  bob_mailer_dev_data:
