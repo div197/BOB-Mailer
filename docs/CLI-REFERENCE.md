@@ -1,14 +1,15 @@
-# BOB Mailer v3.0.0 - CLI Reference
+# BOB Mailer v3 — CLI Reference
 
-Reference for the v3 CLI commands. Use `uv run bob-mailer ...` after
-installation, or `python -m src.cli ...` from the repository root.
+Reference for the v3 CLI commands. Use `uv run bob-mailer ...` locally,
+`docker compose exec bob-mailer bob-mailer ...` inside the container, or
+`python -m src.cli ...` from the repository root.
 
 ---
 
 ## Global Options
 
 ```bash
-python -m src.cli [OPTIONS] COMMAND [ARGS]
+uv run bob-mailer [OPTIONS] COMMAND [ARGS]
 
 Options:
   -v, --verbose    Enable verbose logging
@@ -20,6 +21,61 @@ Options:
 ---
 
 ## Commands
+
+### serve
+Start the unified runtime supervisor (API + Worker + Scheduler) in one
+`SIGINT`/`SIGTERM`-handled process with fail-fast production secret guardrails.
+
+```bash
+uv run bob-mailer serve [OPTIONS]
+
+Options:
+  --host, -H ADDRESS           Host to bind (default: API_HOST / 127.0.0.1)
+  --port, -p PORT              Port to listen on (default: API_PORT / 8080)
+  --worker-interval SECONDS    Worker poll interval (default: WORKER_POLL_INTERVAL)
+  --worker-max-jobs COUNT      Worker max jobs per cycle (default: WORKER_MAX_JOBS_PER_CYCLE)
+  --scheduler-interval SECONDS Scheduler tick interval (default: SCHEDULER_CHECK_INTERVAL)
+  --no-worker                  Disable background queue worker
+  --no-scheduler               Disable autonomous scheduler
+  --allow-insecure-dev         Bypass production secret guardrails (local dev only)
+```
+
+### dlq
+Inspect or replay permanently failed (dead-letter) jobs.
+
+```bash
+uv run bob-mailer dlq list [--limit 50]
+uv run bob-mailer dlq replay <JOB_ID>
+```
+
+### artifact
+List, inspect, or publish immutable `TemplateArtifact v1` revisions in the local SQLite registry.
+
+```bash
+uv run bob-mailer artifact list [--limit 50]
+uv run bob-mailer artifact show <ARTIFACT_ID> [--revision N]
+uv run bob-mailer artifact publish --file ./compiled_welcome.json
+```
+
+### mcp
+Start the zero-dependency JSON-RPC 2.0 Model Context Protocol (MCP) stdio server
+exposing safe durable email tools (`bob_enqueue_email`, `bob_get_job`,
+`bob_list_dlq`, `bob_replay_dlq`, `bob_list_artifacts`, `bob_queue_stats`,
+`bob_webhook_outbox_stats`, `bob_health_check`) directly to AI agents.
+
+```bash
+uv run bob-mailer mcp
+```
+
+### backup
+Create a consistent hot SQLite backup of the main (and colocated audit) database
+while the runtime is live using SQLite's Online Backup API.
+
+```bash
+uv run bob-mailer backup --output /data/backups/bob_mailer_backup.db
+```
+
+---
 
 ### send
 Send email immediately (synchronous).

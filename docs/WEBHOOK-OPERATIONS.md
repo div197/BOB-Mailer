@@ -1,10 +1,9 @@
 # BOB Mailer Webhook Operations
 
-Status: v3.0 POC runbook, checked 2026-08-14 (Asia/Kolkata)
+Status: v3.1 runbook (durable `webhook_outbox` enabled)
 
 This document explains what the ZeptoMail webhook feature does, what BOB
-Mailer already proves locally, and what is still required for a live public
-webhook.
+Mailer proves locally, and what is required for a live public webhook.
 
 ## What a webhook is
 
@@ -68,16 +67,25 @@ Keep both outside Git and logs:
 WEBHOOK_SECRET=use-the-key-configured-in-the-ZeptoMail-Webhooks-panel
 WEBHOOK_REQUIRE_SIGNATURE=True
 WEBHOOK_SIGNATURE_TTL_SECONDS=300
+WEBHOOK_ALLOW_LEGACY_SIGNATURE=False
 WEBHOOK_URL=https://mailer.example.com/api/webhooks/zeptomail
 ENABLE_WEBHOOKS=True
 ```
 
-Current truth: `WEBHOOK_SECRET` is configured in the local runtime, but the
-checked configuration has no `WEBHOOK_URL` and `ENABLE_WEBHOOKS=False`. The
-API route exists locally, but there is no proven public callback registration.
-The `WEBHOOK_URL` and `ENABLE_WEBHOOKS` settings are currently configuration
-metadata; they do not automatically deploy a server or register a URL in the
-ZeptoMail dashboard.
+Current truth: `WEBHOOK_SECRET` is provisioned in local `.env` (`0600`), while
+`ENABLE_WEBHOOKS=False` and `WEBHOOK_URL` remains unset until you expose a
+public HTTPS tunnel/proxy and register the callback in ZeptoMail.
+`WEBHOOK_ALLOW_LEGACY_SIGNATURE=False` disables the timestamp-less pre-v3
+raw-body HMAC fallback by default.
+
+Quick HTTPS exposure for the running OrbStack container (`127.0.0.1:8090`):
+
+```bash
+cloudflared tunnel --url http://127.0.0.1:8090
+```
+
+For permanent production webhooks, use a named Cloudflare Tunnel or Caddy/nginx
+TLS reverse proxy that forwards exact raw body bytes and headers.
 
 For a live deployment, also require:
 
@@ -159,19 +167,23 @@ The current POC has proven the send API and Gmail receipt. It has not proven
 steps 1–6 against a public ZeptoMail callback until a public URL is configured
 and the dashboard sends a real event.
 
-## Current reliability boundary
+## Durable outbox & callback reliability
 
-The current receiver is a synchronous POC path. It claims the event ID in the
-SQLite receipt ledger before running analytics and campaign callbacks. Callback
-exceptions are logged, but the receipt is not currently moved into a durable
-retry or dead-letter state; the HTTP response can therefore still be `200`
-after a callback-side failure. The in-process `handle_async` queue is useful for
-local experiments, but it is not a durable production outbox. This means the
-local tests prove authenticated admission and duplicate suppression, not
-durable callback retry semantics. A production-grade next phase should add an
-outbox with explicit pending/processing/succeeded/failed states, bounded retry,
-lease recovery, and operator-visible failure metrics before relying on webhook
-events for business-critical campaign state.
+Verified webhook events are committed atomically into both `webhook_receipts`
+(idempotency ledger) and `webhook_outbox` (`status='pending'`) inside a single
+SQLite `BEGIN IMMEDIATE` transaction before callbacks execute:
+
+- If all callbacks (analytics, per-job `email_events` timeline, campaign
+  status) succeed immediately, `webhook_outbox.status` transitions to
+  `succeeded`.
+- If any callback raises, `webhook_outbox` records `last_error`, schedules
+  exponential backoff retry (`next_attempt_at`), and moves persistently failing
+  events to `dead_letter` after `max_attempts` (default 5).
+- `Scheduler` drains due `webhook_outbox` rows every 30 seconds, and operators
+  can inspect counts via authenticated `GET /api/webhooks/outbox`.
+
+The in-process `handle_async` helper remains optional for local experiments;
+the synchronous API route backed by `webhook_outbox` is the durable path.
 
 ## Failure meanings
 

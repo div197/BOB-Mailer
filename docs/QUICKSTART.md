@@ -1,114 +1,104 @@
-# BOB Mailer v3.0.0 — Quick Start
+# BOB Mailer v3 — Quick Start
 
-This quick start verifies the local system. It does not send a real email
-until you deliberately configure provider credentials and an approved test
-recipient.
+This quick start covers local verification, offline Mailpit development, and one-command Docker/OrbStack deployment without sending a real email until you explicitly configure live credentials and an approved recipient.
 
-## 1. Install
+## 1. Install & Verify Locally
 
 ```bash
 git clone https://github.com/MirchiBada/BOB-Mailer.git
 cd BOB-Mailer
 uv sync --extra dev
+uv run --frozen --extra dev pytest -q
+uv run --frozen --extra dev ruff check src tests
+uv run --frozen python -m compileall -q src tests
+uv run --frozen --extra dev pip-audit -r requirements.txt
 ```
 
 The project targets Python 3.14 (`>=3.14,<3.15`).
 
-## 2. Verify without credentials
+## 2. Offline End-to-End Dev Stack (Mailpit — Zero API Keys)
+
+Test the entire API -> SQLite queue -> Worker -> SMTP -> rendered inbox flow locally:
 
 ```bash
-uv run pytest -q
-uv run ruff check src tests
-uv run python -m compileall -q src tests
-uv run bob-mailer --help
+docker compose -f docker-compose.dev.yml up -d --build
 ```
 
-## 3. Configure locally
+- **BOB Mailer Dev API**: `http://127.0.0.1:8091`
+- **Mailpit Web Inbox UI**: `http://127.0.0.1:8025`
+
+Enqueue a test email with `Idempotency-Key`:
+
+```bash
+curl -s -X POST http://127.0.0.1:8091/api/queue/enqueue \
+  -H "Authorization: Bearer bob-local-dev-token-0123456789abcdef" \
+  -H "Idempotency-Key: dev-smoke-001" \
+  -H "Content-Type: application/json" \
+  -d '{"to":["dev@example.com"],"subject":"Mailpit Smoke","html":"<p>Works offline!</p>"}'
+```
+
+## 3. Configure Live Credentials Safely
 
 ```bash
 cp .env.example .env
+chmod 600 .env
 ```
 
-Set canonical values in the untracked `.env` file:
+Set real values in untracked `.env` (never commit `.env` or paste tokens in chat):
 
 ```dotenv
 EMAIL_PROVIDER=zeptomail
 ZEPTOMAIL_API_KEY=your_send_mail_token_here
 ZEPTOMAIL_FROM_EMAIL=sender@yourdomain.com
 ZEPTOMAIL_FROM_NAME=BOB Mailer
-API_AUTH_REQUIRED=true
-API_AUTH_TOKEN=replace-with-a-long-random-token
+API_AUTH_REQUIRED=True
+API_AUTH_TOKEN=<48-char-random-secret>
+WEBHOOK_SECRET=<48-char-random-secret>
 ```
 
-The historical `ZEPOMAIL_*` spelling is accepted as a migration alias. New
-deployments should use `ZEPTOMAIL_*`. Never commit `.env` or paste the token
-into chat.
-
-## 4. Inspect readiness
+Inspect configuration and readiness without printing secrets:
 
 ```bash
 uv run bob-mailer config
 uv run bob-mailer health --detailed
 ```
 
-Health can confirm local configuration and endpoint resolution. It does not
-claim that a provider send succeeded.
+## 4. Run Unified One-Command Runtime
 
-## 5. Exercise the local queue
-
+### Native Local Process
 ```bash
-uv run bob-mailer enqueue \
-  --to user@example.com \
-  --subject "Local queue test" \
-  --html "<p>Queued locally.</p>"
-uv run bob-mailer stats
+uv run bob-mailer serve --host 127.0.0.1 --port 8080
 ```
 
-Start the worker only after the provider gate is approved:
-
+### Production Container (OrbStack / Docker Compose)
 ```bash
-uv run bob-mailer worker
+docker compose up -d --build
+docker compose ps
 ```
 
-## 6. Start the API safely
+By default, `docker-compose.yml` binds `127.0.0.1:8090 -> container:8080` (configurable via `BOB_HOST_PORT`), persists SQLite WAL data in volume `bob_mailer_data`, and runs as non-root `uid=10001`.
 
+Public probes & OpenAPI schema:
 ```bash
-uv run bob-mailer api --host 127.0.0.1 --port 8080
+curl -s http://127.0.0.1:8090/api/health/live
+curl -s http://127.0.0.1:8090/api/health/ready
+curl -s http://127.0.0.1:8090/api/openapi.json
 ```
 
-Public probes:
-
+Authenticated operational calls:
 ```bash
-curl http://127.0.0.1:8080/api/health/live
-curl http://127.0.0.1:8080/api/version
+curl -s -H "Authorization: Bearer $API_AUTH_TOKEN" \
+  http://127.0.0.1:8090/api/queue/stats
 ```
 
-Operational routes require the configured token:
+## 5. Inspect Jobs, DLQ, Audit Trail & Backups
 
 ```bash
-curl -H "Authorization: Bearer $API_AUTH_TOKEN" \
-  http://127.0.0.1:8080/api/queue/stats
+docker compose exec bob-mailer bob-mailer stats
+docker compose exec bob-mailer bob-mailer status <JOB_ID>
+docker compose exec bob-mailer bob-mailer dlq list
+docker compose exec bob-mailer bob-mailer audit --stats
+docker compose exec bob-mailer bob-mailer backup --output /data/backups/bob.db
 ```
 
-## 7. Controlled live-send gate
-
-Before running `send` or allowing a worker to submit, confirm the sender
-address/domain, regional endpoint, recipient, provider quota, and rollback
-owner. Use only the approved test address, record the provider response ID,
-and keep the credential out of output. A successful local test is not live
-delivery proof.
-
-## Troubleshooting
-
-- **Provider not configured**: set `ZEPTOMAIL_API_KEY` in the untracked `.env`.
-- **API authentication is not configured**: set a non-empty `API_AUTH_TOKEN` or
-  intentionally disable auth only for an isolated local test.
-- **401 from the provider**: verify the token and sender setup in ZeptoMail;
-  do not print the token while diagnosing.
-- **Webhook rejected**: preserve the exact raw body, use the provider secret,
-  and verify the `producer-signature` timestamp is inside the configured TTL.
-- **Module not found**: run `uv sync --extra dev` from the repository root.
-
-See [CAPABILITIES.md](CAPABILITIES.md) for the proof boundary and
-[V3-ARCHITECTURE-RESEARCH.md](V3-ARCHITECTURE-RESEARCH.md) for design and
-competition context.
+See [API-REFERENCE.md](API-REFERENCE.md), [DEPLOYMENT-OPERATIONS.md](DEPLOYMENT-OPERATIONS.md), and [WEBHOOK-OPERATIONS.md](WEBHOOK-OPERATIONS.md) for full details.
